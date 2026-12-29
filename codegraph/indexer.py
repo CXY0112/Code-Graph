@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .dispatch import InstanceCalls
+
 
 IGNORED_DIRS = {"__pycache__", "node_modules", "venv", "env", "build", "dist", "site-packages"}
 MAX_FILES = 2000
@@ -23,6 +25,7 @@ class Scope:
     owner: str
     parent: Scope | None = None
     kind: str = "file"
+    definition: ast.AST | None = None
     bindings: dict = field(default_factory=lambda: defaultdict(set))
 
 
@@ -46,6 +49,13 @@ class Project:
     graph: dict
     sources: dict[str, Source]
     nodes: dict[str, dict]
+    instance_calls: InstanceCalls
+
+    def dispatch(self, node_id: str):
+        node = self.nodes.get(node_id)
+        if not node or node["kind"] != "function":
+            return None
+        return self.instance_calls.related(node_id, node["name"])
 
     def preview(self, node_id: str, start: int | None = None):
         node = self.nodes.get(node_id)
@@ -156,7 +166,7 @@ class Collector(ast.NodeVisitor):
     def __init__(self, source: Source, nodes: dict):
         self.source = source
         self.nodes = nodes
-        self.scope = Scope(source.id)
+        self.scope = Scope(source.id, definition=source.tree)
         self.root_scope = self.scope
         self.scopes = {source.id: self.scope}
         self.calls = []
@@ -189,7 +199,7 @@ class Collector(ast.NodeVisitor):
             "doc": doc_summary(node),
         }
         self.bind(node.name, "symbol", node_id)
-        self.scope = Scope(node_id, previous, kind)
+        self.scope = Scope(node_id, previous, kind, node)
         self.scopes[node_id] = self.scope
         if kind == "function":
             args = node.args
@@ -388,7 +398,7 @@ def configured_entries(root, resolver):
     return entries
 
 
-def extract_relationships(collectors, nodes, resolver):
+def extract_relationships(collectors, nodes, resolver, instance_calls):
     calls = []
     imports = []
     unknown = defaultdict(list)
@@ -402,6 +412,8 @@ def extract_relationships(collectors, nodes, resolver):
         guard_targets = set()
         for scope, call, in_main in collector.calls:
             target = resolver.resolve_call(scope, call.func)
+            if target is None:
+                target = next(iter(instance_calls.methods(scope, call)), None)
             label = ast.unparse(call.func)[:160]
             if target:
                 calls.append({"source": scope.owner, "target": target, "line": call.lineno, "label": label})
@@ -409,6 +421,7 @@ def extract_relationships(collectors, nodes, resolver):
                     guard_targets.add(target)
             else:
                 unknown[scope.owner].append({"line": call.lineno, "label": label})
+                instance_calls.remember(scope, call, label)
         if collector.source.path.endswith("/__main__.py") or collector.source.path == "__main__.py":
             entries.append({"id": file_id, "label": collector.source.path, "reason": "Python 模块入口"})
         for target in sorted(guard_targets):
@@ -464,7 +477,8 @@ def index_project(root: Path):
                 continue
             collectors.append(collector)
     resolver = Resolver(collectors)
-    calls, imports, unknown, detected_entries = extract_relationships(collectors, nodes, resolver)
+    instance_calls = InstanceCalls(resolver)
+    calls, imports, unknown, detected_entries = extract_relationships(collectors, nodes, resolver, instance_calls)
     entries = {}
     for entry in [*configured_entries(root, resolver), *detected_entries]:
         entries.setdefault(entry["id"], entry)
@@ -476,4 +490,4 @@ def index_project(root: Path):
         "entries": list(entries.values()), "unknown": dict(unknown),
         "warnings": warnings,
     }
-    return Project(graph, sources, nodes)
+    return Project(graph, sources, nodes, instance_calls)

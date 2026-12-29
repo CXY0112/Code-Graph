@@ -9,6 +9,8 @@ const ROWS_PER_COLUMN = 7;
 const MIN_SCALE = .025;
 const MAX_SCALE = 2.5;
 const PORT_GAP = 11;
+const BLOCK_PADDING = 14;
+const MEMBER_GAP = 24;
 
 export function element(tag, className, value) {
   const node = document.createElement(tag);
@@ -18,7 +20,7 @@ export function element(tag, className, value) {
 }
 
 export function kindIcon(kind) {
-  const labels = { group: "▦", file: "py", class: "C", function: "ƒ" };
+  const labels = { folder: "▦", file: "py", class: "C", function: "ƒ" };
   const icon = element("span", `kind ${kind}`, labels[kind]);
   icon.setAttribute("aria-hidden", "true");
   return icon;
@@ -55,7 +57,7 @@ function getRanks(nodes, edges) {
   return ranks;
 }
 
-function layout(nodes, edges, ranks) {
+function layout(nodes, edges, ranks, sizes = new Map()) {
   const columns = new Map();
   const positions = new Map();
   ranks ??= getRanks(nodes, edges);
@@ -81,15 +83,97 @@ function layout(nodes, edges, ranks) {
     }
     return subcolumns;
   });
-  const count = Math.max(...ordered.map((column) => column.length));
-  for (const [columnIndex, column] of ordered.entries()) {
-    const x = PADDING + columnIndex * (CARD_WIDTH + COLUMN_GAP);
-    for (const [index, node] of column.entries()) {
-      const y = PADDING + (count - column.length) * (CARD_HEIGHT + ROW_GAP) / 2 + index * (CARD_HEIGHT + ROW_GAP);
+  const heights = ordered.map((column) =>
+    column.reduce((sum, node) => sum + (sizes.get(node.id)?.height ?? CARD_HEIGHT) + ROW_GAP, -ROW_GAP));
+  const height = Math.max(...heights);
+  let x = PADDING;
+  for (const [index, column] of ordered.entries()) {
+    let y = PADDING + (height - heights[index]) / 2;
+    for (const node of column) {
       positions.set(node.id, { x, y });
+      y += (sizes.get(node.id)?.height ?? CARD_HEIGHT) + ROW_GAP;
     }
+    x += Math.max(...column.map((node) => sizes.get(node.id)?.width ?? CARD_WIDTH)) + COLUMN_GAP;
   }
   return positions;
+}
+
+function blockLayout(nodes, edges, blocks, ranks) {
+  const owners = new Map();
+  const sizes = new Map();
+  for (const { id, members } of blocks) {
+    for (const member of members) owners.set(member, id);
+    const columns = Math.min(3, Math.max(1, Math.ceil(Math.sqrt(members.length))));
+    const rows = Math.ceil(members.length / columns);
+    sizes.set(id, {
+      columns,
+      width: 2 * BLOCK_PADDING + columns * CARD_WIDTH + (columns - 1) * MEMBER_GAP,
+      height: 2 * BLOCK_PADDING + CARD_HEIGHT + rows * (CARD_HEIGHT + MEMBER_GAP),
+    });
+  }
+  const projected = new Map();
+  for (const edge of edges) {
+    const source = owners.get(edge.source) || edge.source;
+    const target = owners.get(edge.target) || edge.target;
+    if (source !== target) projected.set(JSON.stringify([source, target]), { source, target });
+  }
+  const representatives = nodes.filter((node) => !owners.has(node.id));
+  const positions = layout(representatives, [...projected.values()], ranks, sizes);
+  for (const { id, members } of blocks) {
+    const origin = positions.get(id);
+    const { columns } = sizes.get(id);
+    const header = { x: origin.x + BLOCK_PADDING, y: origin.y + BLOCK_PADDING };
+    positions.set(id, header);
+    for (const [index, member] of members.entries()) {
+      positions.set(member, {
+        x: header.x + (index % columns) * (CARD_WIDTH + MEMBER_GAP),
+        y: header.y + (1 + Math.floor(index / columns)) * (CARD_HEIGHT + MEMBER_GAP),
+      });
+    }
+  }
+  return { positions, owners, sizes };
+}
+
+function placeRelated(positions, sizes, placements, custom, previous) {
+  const occupied = [];
+  function reserve(id, { x, y }) {
+    const block = sizes.get(id);
+    const left = x - (block ? BLOCK_PADDING : 0);
+    const top = y - (block ? BLOCK_PADDING : 0);
+    occupied.push({ left, top, right: left + (block?.width ?? CARD_WIDTH),
+      bottom: top + (block?.height ?? CARD_HEIGHT) });
+  }
+  function available({ x, y }) {
+    return !occupied.some(({ left, top, right, bottom }) => x < right + MEMBER_GAP
+      && x + CARD_WIDTH + MEMBER_GAP > left && y < bottom + MEMBER_GAP && y + CARD_HEIGHT + MEMBER_GAP > top);
+  }
+  for (const [id, point] of positions) reserve(id, point);
+  // Retain manually placed cards and previous detection results before placing new ones.
+  for (const id of placements.keys()) {
+    const moved = custom.get(id);
+    const old = previous?.get(id);
+    const point = moved || (old && available(old) ? old : null);
+    if (point) {
+      positions.set(id, { ...point });
+      reserve(id, point);
+    }
+  }
+  const slots = new Map();
+  for (const [id, anchor] of placements) {
+    if (positions.has(id)) continue;
+    const origin = positions.get(anchor) || positions.values().next().value || { x: PADDING, y: PADDING };
+    let slot = slots.get(anchor) || 0;
+    let point;
+    do {
+      const row = slot % 7;
+      point = { x: origin.x + (Math.floor(slot / 7) + 1) * (CARD_WIDTH + COLUMN_GAP),
+        y: origin.y + (row % 2 ? -(row + 1) / 2 : row / 2) * (CARD_HEIGHT + ROW_GAP) };
+      slot += 1;
+    } while (!available(point));
+    slots.set(anchor, slot);
+    positions.set(id, point);
+    reserve(id, point);
+  }
 }
 
 const NORMALS = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] };
@@ -310,7 +394,8 @@ export class Canvas {
     });
   }
 
-  render(nodes, edges, { key, selected, focusAnchor, ranks, subtitle, reset = false, restoreCamera }) {
+  render(baseNodes, baseEdges, { key, selected, ranks, blocks = [], added, subtitle, reset = false, restoreCamera, keepCamera }) {
+    const nodes = added.nodes;
     const restoreFocus = this.stage.contains(document.activeElement) ? document.activeElement.dataset.id : "";
     const needsInitialFrame = reset || !this.world;
     this.finishDrag();
@@ -318,22 +403,36 @@ export class Canvas {
     this.world = null;
     this.cards = new Map();
     this.lines = [];
+    this.blocks = new Map();
     if (!nodes.length) {
       this.zoomLevel.textContent = "";
       return;
     }
-    this.positions = layout(nodes, edges, ranks);
-    this.focusAnchor = focusAnchor;
+    const previousPositions = this.layoutKey === key ? this.positions : null;
+    this.layoutKey = key;
+    const arrangement = blockLayout(baseNodes, baseEdges, blocks, ranks);
+    this.positions = arrangement.positions;
+    this.owners = arrangement.owners;
     if (!this.layouts.has(key)) this.layouts.set(key, new Map());
     this.customPositions = this.layouts.get(key);
     for (const id of this.positions.keys()) {
       const moved = this.customPositions.get(id);
       if (moved) this.positions.set(id, { ...moved });
     }
+    placeRelated(this.positions, arrangement.sizes, added.placements, this.customPositions, previousPositions);
     const world = element("div", "world");
+    for (const block of blocks) {
+      const surface = element("div", `graph-block${block.external ? " external" : ""}`);
+      surface.dataset.block = block.id;
+      surface.setAttribute("aria-hidden", "true");
+      this.blocks.set(block.id, { ...block, ...arrangement.sizes.get(block.id), surface });
+      this.placeBlock(this.blocks.get(block.id));
+      world.append(surface);
+    }
     const wires = svg("svg", { class: "wires", width: 1, height: 1, "aria-hidden": "true" });
     const defs = svg("defs", {});
-    for (const [kind, color] of [["call", "#647993"], ["import", "#858c9a"], ["active", "#83bfff"], ["muted", "#333d4b"]]) {
+    for (const [kind, color] of [["call", "#647993"], ["import", "#858c9a"], ["active", "#83bfff"], ["muted", "#333d4b"],
+      ["dynamic", "#f2b660"], ["dynamic-muted", "#9c763c"]]) {
       const marker = svg("marker", { id: `arrow-${kind}`, markerWidth: 7, markerHeight: 7,
         markerUnits: "userSpaceOnUse", refX: 5, refY: 3, orient: "auto", viewBox: "0 0 6 6" });
       marker.append(svg("path", { fill: color, d: "M 0 0 L 6 3 L 0 6 Z" }));
@@ -343,23 +442,36 @@ export class Canvas {
     this.wireBase = svg("g", {});
     this.wireActive = svg("g", {});
     wires.append(this.wireBase, this.wireActive);
-    this.lines = edges.map((edge) => {
-      const kind = edge.calls ? "call" : "import";
+    this.lines = [...baseEdges, ...added.edges].map(({ source: consumer, target: provider, calls, dynamic, anchors }) => {
+      const kind = dynamic ? "dynamic" : calls ? "call" : "import";
       const path = svg("path", { class: `wire ${kind}`, "marker-end": `url(#arrow-${kind})` });
       this.wireBase.append(path);
-      return { ...edge, kind, path };
+      return { source: provider, target: consumer, kind, path, anchors };
     });
     this.updateWires();
     world.append(wires);
     let refocus = null;
     for (const node of nodes) {
       const button = element("button", "graph-node");
+      const block = this.blocks.get(node.id);
+      if (block) {
+        button.classList.add("block-title");
+        button.classList.toggle("external", block.external);
+      }
+      if (this.owners.has(node.id)) button.dataset.owner = this.owners.get(node.id);
       button.dataset.id = node.id;
       button.type = "button";
       this.placeCard(button, this.positions.get(node.id));
       this.cards.set(node.id, button);
-      button.title = node.qualified || node.name;
-      button.append(kindIcon(node.kind), element("strong", "", node.name), element("small", "", subtitle(node)));
+      button.title = node.path || node.qualified || node.name;
+      if (node.kind === "function") button.title = node.qualified;
+      if (block) {
+        const type = node.kind === "folder" ? "文件夹" : "文件";
+        const detail = `${block.external ? "外部" : ""}${type} · ${block.members.length} 个节点`;
+        button.append(element("strong", "", node.name), element("small", "", detail));
+      } else {
+        button.append(kindIcon(node.kind), element("strong", "", node.name), element("small", "", subtitle(node)));
+      }
       button.addEventListener("click", () => this.onSelect(node.id));
       world.append(button);
       if (restoreFocus === node.id) refocus = button;
@@ -373,15 +485,21 @@ export class Canvas {
       if (this.fitted) this.fit();
       else this.paint();
     } else if (needsInitialFrame) this.frame(selected);
+    else if (keepCamera) {
+      if (added.placements.size) this.fitted = false;
+      this.paint();
+    }
     else if (this.fitted) this.fit();
     else this.paint();
     refocus?.focus({ preventScroll: true });
   }
 
-  select(id) {
-    const related = new Set();
-    for (const { source, target, kind, path } of this.lines || []) {
-      const active = source === id || target === id;
+  select(id, anchor = id) {
+    const related = new Set(this.blocks.get(id)?.members);
+    const selected = new Set([id, ...related]);
+    for (const block of this.blocks.values()) block.surface.classList.toggle("selected", block.id === id);
+    for (const { source, target, kind, path, anchors } of this.lines || []) {
+      const active = selected.has(source) || selected.has(target) || anchors?.includes(anchor);
       if (active) {
         related.add(source);
         related.add(target);
@@ -390,7 +508,9 @@ export class Canvas {
       path.classList.toggle("muted", Boolean(id) && !active);
       const targetLayer = active ? this.wireActive : this.wireBase;
       if (path.parentNode !== targetLayer) targetLayer.append(path);
-      path.setAttribute("marker-end", `url(#arrow-${active ? "active" : id ? "muted" : kind})`);
+      const marker = kind === "dynamic" ? (id && !active ? "dynamic-muted" : kind)
+        : active ? "active" : id ? "muted" : kind;
+      path.setAttribute("marker-end", `url(#arrow-${marker})`);
     }
     for (const [key, card] of this.cards) {
       card.classList.toggle("selected", key === id);
@@ -405,12 +525,27 @@ export class Canvas {
     card.style.top = `${y}px`;
   }
 
+  placeBlock(block) {
+    const header = this.positions.get(block.id);
+    block.surface.style.left = `${header.x - BLOCK_PADDING}px`;
+    block.surface.style.top = `${header.y - BLOCK_PADDING}px`;
+    block.surface.style.width = `${block.width}px`;
+    block.surface.style.height = `${block.height}px`;
+  }
+
   updateWires() {
     const points = [...this.positions.values()];
-    const left = Math.min(...points.map(({ x }) => x));
+    let left = Math.min(...points.map(({ x }) => x));
     let top = Math.min(...points.map(({ y }) => y));
-    const right = Math.max(...points.map(({ x }) => x)) + CARD_WIDTH;
+    let right = Math.max(...points.map(({ x }) => x)) + CARD_WIDTH;
     let bottom = Math.max(...points.map(({ y }) => y)) + CARD_HEIGHT;
+    for (const block of this.blocks.values()) {
+      const header = this.positions.get(block.id);
+      left = Math.min(left, header.x - BLOCK_PADDING);
+      top = Math.min(top, header.y - BLOCK_PADDING);
+      right = Math.max(right, header.x - BLOCK_PADDING + block.width);
+      bottom = Math.max(bottom, header.y - BLOCK_PADDING + block.height);
+    }
     const boxes = points.map((node) => ({
       node, left: node.x - 7, right: node.x + CARD_WIDTH + 7,
       top: node.y - 7, bottom: node.y + CARD_HEIGHT + 7,
@@ -444,20 +579,16 @@ export class Canvas {
 
   fitScale() {
     const { left, right, top, bottom } = this.bounds;
-    const focus = this.positions.get(this.focusAnchor);
-    const x = focus ? focus.x + CARD_WIDTH / 2 : (left + right) / 2;
-    const y = focus ? focus.y + CARD_HEIGHT / 2 : (top + bottom) / 2;
-    const width = 2 * Math.max(x - left, right - x);
-    const height = 2 * (Math.max(y - top, bottom - y) + PADDING);
+    const width = right - left;
+    const height = bottom - top + 2 * PADDING;
     return Math.min(1, (this.viewport.clientWidth - 2 * TOOL_CLEARANCE) / width, (this.viewport.clientHeight - 24) / height);
   }
 
   fit() {
     if (!this.world) return;
     const { left, right, top, bottom } = this.bounds;
-    const focus = this.positions.get(this.focusAnchor);
-    const x = focus ? focus.x + CARD_WIDTH / 2 : (left + right) / 2;
-    const y = focus ? focus.y + CARD_HEIGHT / 2 : (top + bottom) / 2;
+    const x = (left + right) / 2;
+    const y = (top + bottom) / 2;
     const scale = Math.max(.001, this.fitScale());
     this.fitted = true;
     this.camera = {
@@ -469,7 +600,7 @@ export class Canvas {
   }
 
   frame(selected) {
-    if (this.focusAnchor || this.fitScale() >= .68) {
+    if (this.fitScale() >= .68) {
       this.fit();
       return;
     }
@@ -535,7 +666,10 @@ export class Canvas {
     const { clientX: x, clientY: y, pointerId: id } = event;
     if (card) {
       card.setPointerCapture(id);
-      this.drag = { id, x, y, card, start: { ...this.positions.get(card.dataset.id) } };
+      const node = card.dataset.id;
+      const block = this.blocks.get(node);
+      const origins = [node, ...(block?.members || [])].map((key) => [key, this.positions.get(key)]);
+      this.drag = { id, x, y, card, block, origins };
       return;
     }
     event.preventDefault();
@@ -562,11 +696,20 @@ export class Canvas {
       drag.moved = true;
       this.fitted = false;
     }
-    const id = drag.card.dataset.id;
-    const position = { x: drag.start.x + dx / this.camera.scale, y: drag.start.y + dy / this.camera.scale };
-    this.positions.set(id, position);
-    this.customPositions.set(id, position);
-    this.placeCard(drag.card, position);
+    for (const [id, start] of drag.origins) {
+      const position = { x: start.x + dx / this.camera.scale, y: start.y + dy / this.camera.scale };
+      const parent = this.blocks.get(this.owners.get(id));
+      if (parent && !drag.block) {
+        const header = this.positions.get(parent.id);
+        position.x = Math.max(header.x, Math.min(position.x, header.x + parent.width - CARD_WIDTH - 2 * BLOCK_PADDING));
+        position.y = Math.max(header.y + CARD_HEIGHT + 8,
+          Math.min(position.y, header.y + parent.height - CARD_HEIGHT - 2 * BLOCK_PADDING));
+      }
+      this.positions.set(id, position);
+      this.customPositions.set(id, position);
+      this.placeCard(this.cards.get(id), position);
+    }
+    if (drag.block) this.placeBlock(drag.block);
     this.updateWires();
   }
 

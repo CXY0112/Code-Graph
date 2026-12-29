@@ -1,4 +1,5 @@
 import { Canvas, element, kindIcon } from "./graph.js";
+import { ROOT, hierarchy, overview, directory, fileView, relatedDependencies, addRelatedDependencies } from "./views.js";
 
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -9,6 +10,7 @@ const state = {
 const canvas = new Canvas($("viewport"), $("stage"), selectNode, $("zoom-level"));
 let sourceToken = 0;
 let noticeTimer = 0;
+let openDialogVersion = 0;
 
 function plural(count, suffix) { return `${count} ${suffix}`; }
 
@@ -27,13 +29,13 @@ function appendTo(map, key, value) {
 function ingest(graph, keepSelection = false) {
   const previous = keepSelection ? state.nodes.get(state.selected) : null;
   state.graph = graph;
-  state.nodes = new Map([...graph.groups, ...graph.nodes].map((node) => [node.id, node]));
-  state.children = new Map();
+  state.index = hierarchy(graph.nodes);
+  state.nodes = state.index.nodes;
+  state.children = state.index.children;
   state.incoming = new Map();
   state.outgoing = new Map();
   state.history = [];
   canvas.layouts.clear();
-  for (const node of graph.nodes) appendTo(state.children, node.parent, node);
   for (const edge of graph.calls) {
     appendTo(state.outgoing, edge.source, edge);
     appendTo(state.incoming, edge.target, edge);
@@ -45,6 +47,8 @@ function ingest(graph, keepSelection = false) {
   }
   if (!keepSelection || !state.nodes.has(state.view.anchor)) {
     state.view = { mode: "overview", anchor: "" };
+  } else {
+    state.view = { mode: state.view.mode, anchor: state.view.anchor };
   }
   if (previous?.path) {
     const matches = graph.nodes.filter((node) => node.path === previous.path
@@ -92,11 +96,13 @@ function render(reset = false, camera) {
 }
 
 function navigate(mode, anchor = "") {
-  if (!state.graph || (state.view.mode === mode && state.view.anchor === anchor)) return;
+  if (!state.graph) return;
+  if (state.view.mode === mode && state.view.anchor === anchor) return;
   state.history.push({ view: state.view, selected: state.selected, camera: canvas.snapshot() });
   state.view = { mode, anchor };
   if (anchor) state.expanded.add(anchor);
   render(true);
+  return state.view;
 }
 
 function goUp() {
@@ -133,7 +139,7 @@ function treeRow(node, depth, searchResult = false) {
   button.title = node.qualified || node.name;
   if (state.selected === node.id) button.setAttribute("aria-current", "true");
   button.append(kindIcon(node.kind), element("span", "name", searchResult ? node.qualified : node.name));
-  if (node.kind === "group") button.append(element("span", "count", node.files.length));
+  if (node.kind === "folder") button.append(element("span", "count", node.fileCount));
   row.append(button);
   return row;
 }
@@ -144,20 +150,21 @@ function renderTree() {
   const term = $("search").value.trim().toLocaleLowerCase();
   const fragment = document.createDocumentFragment();
   if (term) {
-    const matches = state.graph.nodes.filter((node) =>
-      [node.name, node.path, node.qualified].some((part) => part.toLocaleLowerCase().includes(term)));
+    const matches = [...state.nodes.values()].filter((node) => node.id !== ROOT &&
+      [node.name, node.path, node.qualified].some((part) => part?.toLocaleLowerCase().includes(term)));
     matches.sort((a, b) => Number(b.name.toLocaleLowerCase() === term) - Number(a.name.toLocaleLowerCase() === term));
     fragment.append(element("p", "tree-caption", `搜索结果 · ${matches.length}`));
     for (const node of matches.slice(0, 100)) fragment.append(treeRow(node, 0, true));
-    if (!matches.length) fragment.append(element("p", "tree-empty", "没有匹配的文件、类或函数。"));
+    if (!matches.length) fragment.append(element("p", "tree-empty", "没有匹配的文件夹、文件、类或函数。"));
   } else {
-    fragment.append(element("p", "tree-caption", `${state.graph.groups.length} 个模块 · ${state.graph.nodes.filter((node) => node.kind === "file").length} 个文件`));
+    const folderCount = state.nodes.size - state.graph.nodes.length - 1;
+    fragment.append(element("p", "tree-caption", `${folderCount} 个文件夹 · ${state.nodes.get(ROOT).fileCount} 个文件`));
     function branch(node, depth) {
       fragment.append(treeRow(node, depth));
       if (!state.expanded.has(node.id)) return;
       for (const child of state.children.get(node.id) || []) branch(child, depth + 1);
     }
-    for (const group of state.graph.groups) branch(group, 0);
+    for (const node of state.children.get(ROOT) || []) branch(node, 0);
   }
   tree.replaceChildren(fragment);
   if (refocus) [...tree.querySelectorAll("[data-focus]")].find((button) => button.dataset.focus === refocus)?.focus();
@@ -205,71 +212,6 @@ function traceGraph(anchor, depth) {
   return { nodes, edges: [...edges.values()], ranks, hidden: ranks.size - nodes.length };
 }
 
-function visibleModuleEdges() {
-  const showCalls = $("show-calls").checked;
-  const showImports = $("show-imports").checked;
-  return state.graph.groupEdges.filter((edge) => (showCalls && edge.calls) || (showImports && edge.imports))
-    .map((edge) => ({ ...edge, calls: showCalls ? edge.calls : 0, imports: showImports ? edge.imports : 0 }));
-}
-
-function overviewGraph() {
-  const edges = visibleModuleEdges();
-  const weights = new Map(state.graph.groups.map((node) => [node.id, 0]));
-  for (const edge of edges) {
-    weights.set(edge.source, weights.get(edge.source) + 1);
-    weights.set(edge.target, weights.get(edge.target) + 1);
-  }
-  const chosen = new Set();
-  for (const entry of state.graph.entries) chosen.add(state.nodes.get(entry.id).group);
-  for (const node of [...state.graph.groups].sort((a, b) => weights.get(b.id) - weights.get(a.id))) {
-    if (chosen.size >= 48) break;
-    chosen.add(node.id);
-  }
-  const visible = new Set([...chosen].slice(0, 48));
-  return {
-    nodes: state.graph.groups.filter((node) => visible.has(node.id)),
-    edges: edges.filter((edge) => visible.has(edge.source) && visible.has(edge.target)),
-    hidden: state.graph.groups.length - visible.size,
-  };
-}
-
-function relatedModules(anchor) {
-  const edges = visibleModuleEdges().filter((edge) => edge.source === anchor || edge.target === anchor);
-  const ranks = new Map([[anchor, 0]]);
-  for (const edge of edges) if (edge.target === anchor) ranks.set(edge.source, -1);
-  for (const edge of edges) {
-    if (edge.source === anchor && !ranks.has(edge.target)) ranks.set(edge.target, 1);
-  }
-  return { nodes: [...ranks.keys()].map((id) => state.nodes.get(id)), edges, ranks, hidden: 0 };
-}
-
-function expandedGraph(anchor) {
-  const children = state.children.get(anchor) || [];
-  const childrenIds = new Set(children.map((node) => node.id));
-  const parents = new Map();
-  function owner(id) {
-    if (!parents.has(id)) {
-      let node = state.nodes.get(id);
-      while (node && !childrenIds.has(node.id)) node = state.nodes.get(node.parent);
-      parents.set(id, node?.id);
-    }
-    return parents.get(id);
-  }
-  const edges = new Map();
-  for (const [control, relationships] of [["calls", state.graph.calls], ["imports", state.graph.imports]]) {
-    if (!$(`show-${control}`).checked) continue;
-    for (const edge of relationships) {
-      const source = owner(edge.source);
-      const target = owner(edge.target);
-      if (!source || !target || source === target) continue;
-      const key = JSON.stringify([source, target]);
-      if (!edges.has(key)) edges.set(key, { source, target, calls: 0, imports: 0 });
-      edges.get(key)[control] += 1;
-    }
-  }
-  return { nodes: children, edges: [...edges.values()], hidden: 0 };
-}
-
 function visibleSelection() {
   let node = state.nodes.get(state.selected);
   while (node && !state.visible.has(node.id)) node = state.nodes.get(node.parent);
@@ -277,78 +219,120 @@ function visibleSelection() {
 }
 
 function expandableSelection() {
-  const selected = state.nodes.get(state.selected);
-  if (!selected) return undefined;
-  const node = state.view.mode === "overview" && selected.kind !== "group"
-    ? state.nodes.get(selected.group) : selected;
-  if (state.view.mode === "structure" && node?.id === state.view.anchor) return undefined;
-  return state.children.get(node?.id)?.length ? node : undefined;
+  const node = state.nodes.get(state.selected);
+  if (node && (node.kind === "folder" || node.kind === "file") && node.id !== state.view.anchor) return node;
+}
+
+function openStructure(node) {
+  navigate(node.kind === "folder" ? "directory" : "file", node.kind === "folder" ? node.id : node.file);
+}
+
+async function detectRelated(node) {
+  const { graph, view, index } = state;
+  view.detections ??= new Map();
+  const previous = view.detections.get(node.id);
+  if (previous?.pending) return;
+  const pending = node.kind === "function";
+  const report = { edges: relatedDependencies(index, graph, node), candidates: previous?.candidates || [], pending };
+  view.detections.set(node.id, report);
+  renderCanvas(false, undefined, true);
+  if (!pending) return;
+  const params = new URLSearchParams({ id: node.id, project: graph.path });
+  try {
+    const response = await fetchJson(`/api/dispatch?${params}`);
+    report.candidates = response.calls.filter((edge) => index.nodes.has(edge.source) && index.nodes.has(edge.target));
+  } catch (error) {
+    report.error = error.message;
+  } finally {
+    report.pending = false;
+    if (state.graph === graph && state.view === view) {
+      renderCanvas(false, undefined, true);
+      if (state.tab === "detail") renderInspector();
+    }
+  }
 }
 
 function renderCanvasSelection() {
   const id = visibleSelection();
   const node = state.nodes.get(state.selected);
   const expandable = expandableSelection();
-  canvas.select(id);
-  $("trace").disabled = !node || node.kind === "group";
+  canvas.select(id, state.selected);
+  $("trace").disabled = !node || node.kind === "folder";
   $("view-expand").disabled = !expandable;
   const expandLabels = {
-    group: ["展开模块", "查看模块中的文件"],
-    file: ["展开文件", "查看文件中的类和函数"],
-    class: ["展开类", "查看类的方法与内部定义"],
-    function: ["展开定义", "查看函数中的嵌套定义"],
+    folder: ["展开文件夹", "打开子目录图"],
+    file: ["展开文件", "打开文件视图"],
   };
   const [label, help] = expandLabels[expandable?.kind] ||
-    [state.view.mode === "overview" ? "展开模块" : "展开节点", "选中可展开的节点后查看内部结构"];
+    ["展开", "选中文件夹或文件后查看内部结构"];
   $("expand-label").textContent = label;
   $("expand-help").textContent = help;
   $("view-up").disabled = state.history.length === 0;
-  const module = node?.kind === "group" ? node.id : node?.group;
-  $("view-related").disabled = !module;
-  $("view-related").setAttribute("aria-pressed", String(state.view.mode === "related" && state.view.anchor === module));
+  const canDetect = ["folder", "file", "function"].includes(node?.kind);
+  const pending = state.view.detections?.get(node?.id)?.pending;
+  $("view-related").disabled = !canDetect || Boolean(pending);
+  $("related-help").textContent = node?.kind === "function" ? "在当前图谱补充直接调用和动态派发候选"
+    : canDetect ? "在当前图谱补充该范围的调用和导入关系" : "选中文件夹、文件或函数后检测关系";
 }
 
-function renderCanvas(reset, restoreCamera) {
+function renderCanvas(reset, restoreCamera, keepCamera = false) {
   const { graph, view } = state;
   const anchor = state.nodes.get(view.anchor);
   const isTrace = view.mode === "trace";
-  const isRelated = view.mode === "related";
+  const isFile = view.mode === "file";
   $("overview").setAttribute("aria-pressed", String(view.mode === "overview"));
   $("trace").setAttribute("aria-pressed", String(isTrace));
-  document.querySelector(".edge-options").hidden = isTrace;
+  document.querySelector(".edge-options").hidden = isTrace || isFile;
   $("depth-control").hidden = !isTrace;
-  const context = { overview: "模块关系", structure: "内部结构", trace: "调用关系", related: "关联模块" }[view.mode];
+  const context = { overview: "总览图", directory: "子目录图", file: "文件视图", trace: "调用关系" }[view.mode];
   $("graph-context").textContent = anchor ? `${context} · ${anchor.name}` : context;
   $("graph-context").title = anchor?.qualified || anchor?.name || context;
-  $("graph-tip").textContent = isTrace ? " · 箭头指向被调用方" : " · 箭头指向依赖方";
+  const filters = { calls: isTrace || isFile || $("show-calls").checked,
+    imports: isTrace || isFile || $("show-imports").checked };
   let chart;
   if (isTrace) chart = traceGraph(view.anchor, Number($("depth").value));
-  else if (isRelated) chart = relatedModules(view.anchor);
-  else if (anchor) chart = expandedGraph(view.anchor);
-  else chart = overviewGraph();
-  state.visible = new Set(chart.nodes.map((node) => node.id));
+  else if (view.mode === "directory") chart = directory(state.index, graph, view.anchor, filters);
+  else if (isFile) chart = fileView(state.index, graph, view.anchor);
+  else chart = overview(state.index, graph, filters);
+  const detections = view.detections || new Map();
+  const added = addRelatedDependencies(chart, state.index, detections, filters);
+  const candidateCount = added.edges.filter((edge) => edge.dynamic).length;
+  $("dispatch-legend").hidden = !candidateCount;
+  state.visible = new Set(added.nodes.map((node) => node.id));
   const empty = $("canvas-empty");
-  empty.hidden = Boolean(chart.nodes.length);
-  if (!chart.nodes.length) empty.replaceChildren(element("strong", "", "没有可展示的 Python 模块"),
-    element("p", "", "打开包含 .py 文件的项目目录。"));
+  empty.hidden = Boolean(added.nodes.length);
+  if (!added.nodes.length) empty.replaceChildren(element("strong", "",
+    isFile ? "当前文件没有函数定义" : "没有可展示的 Python 文件"),
+  element("p", "", isFile ? "可以在右侧查看文件源码，或返回上一层。" : "打开包含 .py 文件的项目目录。"));
+  const blockCount = chart.blocks?.length || 0;
   const caption = [
-    plural(chart.nodes.length, anchor && !isRelated ? "个代码节点" : "个模块"),
-    plural(chart.edges.length, isTrace ? "条调用关系" : "条依赖关系"),
+    plural(added.nodes.length - blockCount, "个节点"),
+    plural(chart.edges.length, isTrace || isFile ? "条调用关系" : "条依赖关系"),
   ];
+  if (blockCount) caption.splice(0, 0, plural(blockCount, "个块"));
   if (chart.hidden) caption.push(`画布还有 ${chart.hidden} 个节点未显示`);
   if (isTrace && !chart.edges.length) caption.push("暂无已解析的邻接调用");
-  if (isRelated && !chart.edges.length) caption.push("当前筛选下没有直接关联模块");
+  if (detections.size) {
+    const reports = [...detections.values()];
+    const error = reports.find((report) => report.error)?.error;
+    caption.push(plural(added.edges.length - candidateCount, "条补充关系"));
+    if (candidateCount) caption.push(plural(candidateCount, "条动态派发候选"));
+    if (reports.some((report) => report.pending)) caption.push("正在追踪动态派发");
+    if (error) caption.push(`动态派发检测失败 · ${error}`);
+  }
   if (!isTrace && graph.warnings.length) caption.push(`${graph.warnings.length} 条扫描提示`);
   $("graph-caption").textContent = caption.join(" · ");
   canvas.render(chart.nodes, chart.edges, {
-    key: JSON.stringify(view),
+    key: JSON.stringify([view.mode, view.anchor]),
     selected: visibleSelection(),
-    focusAnchor: isRelated ? view.anchor : undefined,
+    blocks: chart.blocks,
     ranks: chart.ranks,
+    added,
+    keepCamera,
     reset,
     restoreCamera,
-    subtitle: (item) => item.path ? `${item.path.split("/").at(-1)}:${item.line}`
-      : plural(item.files.length, "个 Python 文件"),
+    subtitle: (item) => item.kind === "folder" ? plural(item.fileCount, "个 Python 文件")
+      : item.kind === "file" ? item.path : `${added.placements.has(item.id) ? item.path : item.path.split("/").at(-1)}:${item.line}`,
   });
   renderCanvasSelection();
 }
@@ -375,18 +359,18 @@ function limitedList(container, values, describe, limit = 20) {
 
 function readOverview(container) {
   const { graph } = state;
-  container.append(element("h2", "", "从这里开始"), element("p", "", "从入口查看项目执行的第一段调用，也可以在蓝图中选择模块。"));
+  container.append(element("h2", "", "从这里开始"), element("p", "", "选择文件夹或文件查看结构，也可以从入口查看调用。"));
   const entrySection = section(container, `入口线索 · ${graph.entries.length}`);
   for (const entry of graph.entries.slice(0, 30)) {
     const node = state.nodes.get(entry.id);
     linkItem(entrySection, entry.label, `${entry.reason} · ${node.path}:${node.line}`, node.id);
   }
-  if (!graph.entries.length) entrySection.append(element("p", "", "暂未识别到显式入口。可以从项目目录、模块图或搜索开始。"));
+  if (!graph.entries.length) entrySection.append(element("p", "", "暂未识别到显式入口。可以从总览图或搜索开始。"));
   const scan = section(container, "扫描结果");
   const metrics = element("div", "metrics");
   const files = graph.nodes.filter((node) => node.kind === "file");
   for (const [label, value] of [
-    ["模块", graph.groups.length], ["Python 文件", files.length], ["已解析调用", graph.calls.length],
+    ["文件夹", state.nodes.size - graph.nodes.length - 1], ["Python 文件", files.length], ["已解析调用", graph.calls.length],
   ]) {
     const metric = element("div", "metric");
     metric.append(element("strong", "", value), element("small", "", label));
@@ -402,21 +386,22 @@ function readOverview(container) {
   }
 }
 
-function groupDetails(container, node) {
-  container.append(element("h2", "", node.name), element("p", "", plural(node.files.length, "个 Python 文件")));
-  const contents = section(container, "模块文件");
-  for (const id of node.files) {
-    const file = state.nodes.get(id);
-    linkItem(contents, file.name, file.doc || file.path, id);
+function selectionHeading(node) {
+  const names = { folder: "文件夹", file: "文件", function: "函数", class: "类" };
+  const heading = element("h2", "");
+  heading.append(element("span", "selection-type", `${names[node.kind]}·`), node.name);
+  return heading;
+}
+
+function folderDetails(container, node) {
+  container.append(selectionHeading(node), element("p", "position", node.qualified),
+    element("p", "", plural(node.fileCount, "个 Python 文件")));
+  if (state.view.anchor !== node.id) {
+    container.append(action("打开子目录图", () => openStructure(node)));
   }
-  for (const [direction, label] of [["source", "依赖的模块"], ["target", "依赖此模块"]]) {
-    const edges = state.graph.groupEdges.filter((edge) => edge[direction] === node.id);
-    const panel = section(container, `${label} · ${edges.length}`);
-    for (const edge of edges) {
-      const related = state.nodes.get(direction === "source" ? edge.target : edge.source);
-      linkItem(panel, related.name, `${edge.calls} 次调用 · ${edge.imports} 条导入`, related.id);
-    }
-    if (!edges.length) panel.append(element("p", "", "暂无已解析的跨模块关系。"));
+  const contents = section(container, "直接包含");
+  for (const child of state.children.get(node.id) || []) {
+    linkItem(contents, child.name, child.doc || child.path || child.qualified, child.id);
   }
 }
 
@@ -445,7 +430,7 @@ function showCalls(container, title, edges, direction) {
 }
 
 function codeDetails(container, node) {
-  container.append(element("h2", "", node.name),
+  container.append(selectionHeading(node),
     element("p", "position", `${node.path}:${node.line}`));
   if (node.signature) container.append(element("code", "signature", node.signature));
   if (node.doc) container.append(element("p", "", node.doc));
@@ -460,6 +445,13 @@ function codeDetails(container, node) {
   }
   showCalls(container, "调用者", state.incoming.get(node.id) || [], "source");
   showCalls(container, "调用的定义", state.outgoing.get(node.id) || [], "target");
+  const candidates = [...new Map([...(state.view.detections?.values() || [])]
+    .flatMap(({ candidates }) => candidates)
+    .map((edge) => [JSON.stringify([edge.source, edge.target, edge.line]), edge])).values()];
+  const callers = candidates.filter((edge) => edge.target === node.id);
+  const callees = candidates.filter((edge) => edge.source === node.id);
+  if (callers.length) showCalls(container, "动态派发 · 可能调用者", callers, "source");
+  if (callees.length) showCalls(container, "动态派发 · 可能调用", callees, "target");
   const unknown = state.graph.unknown[node.id] || [];
   if (unknown.length) {
     const block = section(container, "其余调用");
@@ -482,13 +474,14 @@ function decorateCode(line, code) {
 }
 
 async function readSource(container, node, token) {
-  container.replaceChildren(element("h2", "", node.name), element("p", "", "正在读取源码…"));
+  const heading = selectionHeading(node);
+  container.replaceChildren(heading, element("p", "", "正在读取源码…"));
   const params = new URLSearchParams({ id: node.id, project: state.graph.path });
   if (state.sourceStart) params.set("start", state.sourceStart);
   try {
     const source = await fetchJson(`/api/source?${params}`);
     if (token !== sourceToken) return;
-    container.replaceChildren(element("h2", "", node.name), element("p", "position", source.path));
+    container.replaceChildren(heading, element("p", "position", source.path));
     if (!source.total) {
       container.append(element("p", "", "该文件没有可显示的源码。"));
       return;
@@ -521,7 +514,7 @@ async function readSource(container, node, token) {
     nav.append(previous, next);
     container.append(nav);
   } catch (error) {
-    if (token === sourceToken) container.replaceChildren(element("p", "", error.message));
+    if (token === sourceToken) container.replaceChildren(heading, element("p", "", error.message));
   }
 }
 
@@ -535,7 +528,7 @@ function renderInspector() {
   $("source-tab").setAttribute("aria-pressed", String(state.tab === "source"));
   $("detail-tab").setAttribute("aria-pressed", String(state.tab === "detail"));
   if (!node) readOverview(container);
-  else if (node.kind === "group") groupDetails(container, node);
+  else if (node.kind === "folder") folderDetails(container, node);
   else if (state.tab === "source") readSource(container, node, token);
   else codeDetails(container, node);
 }
@@ -552,6 +545,37 @@ function notify(message) {
   $("notice").textContent = message;
   $("notice").hidden = false;
   noticeTimer = setTimeout(() => { $("notice").hidden = true; }, 4200);
+}
+
+function projectPath() {
+  return $("project-path").value.trim().replace(/^"(.*)"$/, "$1");
+}
+
+async function browseProject() {
+  const version = openDialogVersion;
+  const dialog = $("open-dialog");
+  const button = $("browse-project");
+  const errorMessage = $("form-error");
+  button.disabled = true;
+  button.textContent = "选择目录中…";
+  errorMessage.hidden = true;
+  try {
+    const { path } = await fetchJson("/api/pick-directory", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: projectPath() }),
+    });
+    if (dialog.open && version === openDialogVersion && path) {
+      $("project-path").value = path;
+      $("submit").focus();
+    }
+  } catch (error) {
+    if (dialog.open && version === openDialogVersion) {
+      errorMessage.textContent = error.message;
+      errorMessage.hidden = false;
+    }
+  } finally {
+    button.textContent = "浏览…";
+    button.disabled = false;
+  }
 }
 
 async function load(data, keepSelection = false) {
@@ -676,18 +700,18 @@ $("overview").addEventListener("click", () => {
   }
   const root = state.history.find(({ view }) => view.mode === "overview");
   state.history = [];
-  state.view = { mode: "overview", anchor: "" };
+  state.view = root?.view || { mode: "overview", anchor: "" };
   render(true, root?.camera);
 });
 $("trace").addEventListener("click", () => navigate("trace", state.selected));
 $("view-expand").addEventListener("click", () => {
   const node = expandableSelection();
-  if (node) navigate("structure", node.id);
+  if (node) openStructure(node);
 });
 $("view-up").addEventListener("click", goUp);
 $("view-related").addEventListener("click", () => {
   const node = state.nodes.get(state.selected);
-  if (node) navigate("related", node.kind === "group" ? node.id : node.group);
+  if (node) detectRelated(node);
 });
 for (const id of ["show-calls", "show-imports", "depth"]) {
   $(id).addEventListener("change", () => { if (state.graph) renderCanvas(false); });
@@ -702,17 +726,19 @@ $("zoom-out").addEventListener("click", () => canvas.changeZoom(.8));
 $("zoom-in").addEventListener("click", () => canvas.changeZoom(1.25));
 $("zoom-fit").addEventListener("click", () => canvas.changeZoom(null));
 $("open").addEventListener("click", () => {
+  openDialogVersion += 1;
   $("project-path").value = state.graph?.path || "";
   $("form-error").hidden = true;
   $("open-dialog").showModal();
   $("project-path").select();
 });
+$("browse-project").addEventListener("click", browseProject);
 $("refresh").addEventListener("click", () => load({}, true));
 $("load-demo").addEventListener("click", () => load({ demo: true }));
 $("cancel").addEventListener("click", () => $("open-dialog").close());
 $("project-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  const path = $("project-path").value.trim().replace(/^"(.*)"$/, "$1");
+  const path = projectPath();
   if (path) load({ path });
 });
 

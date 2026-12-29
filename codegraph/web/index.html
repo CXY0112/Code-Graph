@@ -29,9 +29,9 @@
     </aside>
     <main class="main">
       <header class="graph-toolbar">
-        <h1 id="graph-context">模块关系</h1>
+        <h1 id="graph-context">总览图</h1>
         <div class="view-switch" aria-label="蓝图视图">
-          <button type="button" id="overview" aria-pressed="true">模块总览</button>
+          <button type="button" id="overview" aria-pressed="true">总览图</button>
           <button type="button" id="trace" aria-pressed="false" disabled>调用路径</button>
         </div>
         <fieldset class="edge-options" aria-label="显示的边">
@@ -42,6 +42,7 @@
           <label for="depth">调用深度</label>
           <select id="depth"><option value="1">1 跳</option><option value="2" selected>2 跳</option></select>
         </div>
+        <span class="dispatch-legend" id="dispatch-legend" hidden><span class="line-key dynamic"></span>动态派发候选</span>
       </header>
       <div class="canvas">
         <div class="canvas-tools" role="group" aria-label="图谱操作">
@@ -50,7 +51,7 @@
               <span class="tool-icon icon-expand" aria-hidden="true"></span>
             </button>
             <div class="tool-hint" role="tooltip">
-              <strong id="expand-label">展开模块</strong>
+              <strong id="expand-label">展开</strong>
               <span id="expand-help">查看选中节点的内部结构</span>
             </div>
           </div>
@@ -68,8 +69,8 @@
               <span class="tool-icon icon-related" aria-hidden="true"></span>
             </button>
             <div class="tool-hint" role="tooltip">
-              <strong id="related-label">关联模块</strong>
-              <span id="related-help">查看所属模块的直接依赖和被依赖的模块</span>
+              <strong id="related-label">动态关联检测</strong>
+              <span id="related-help">在当前图谱补充所选对象的关系</span>
             </div>
           </div>
         </div>
@@ -86,7 +87,7 @@
       </div>
       <footer class="graph-foot">
         <span id="graph-caption" aria-live="polite"></span>
-        <span id="canvas-controls">中键拖动平移 · Ctrl + 滚轮缩放<span id="graph-tip"> · 箭头指向依赖方</span></span>
+        <span id="canvas-controls">中键拖动平移 · Ctrl + 滚轮缩放 · 箭头指向使用者</span>
       </footer>
     </main>
     <div class="pane-divider" id="pane-divider" role="separator" tabindex="0" aria-label="调整详情宽度" aria-orientation="vertical" aria-controls="inspector"></div>
@@ -102,9 +103,12 @@
   <dialog id="open-dialog">
     <form id="project-form">
       <h2>打开 Python 项目</h2>
-      <p>输入本机上的项目根目录。</p>
+      <p>浏览或输入本机上的项目根目录。</p>
       <label for="project-path">目录路径</label>
-      <input id="project-path" required spellcheck="false" placeholder="D:&#92;Projects&#92;my-project">
+      <div class="project-path-row">
+        <input id="project-path" required spellcheck="false" placeholder="D:&#92;Projects&#92;my-project">
+        <button type="button" class="button" id="browse-project">浏览…</button>
+      </div>
       <p role="alert" class="form-error" id="form-error" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="button" id="load-demo">打开示例</button>

@@ -3,6 +3,8 @@
 import argparse
 import json
 import socket
+import subprocess
+import sys
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,7 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
+    "/views.js": ("views.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
 }
 
@@ -30,6 +33,7 @@ class Workbench(ThreadingHTTPServer):
         self.address = f"127.0.0.1:{self.server_port}"
         self.project = index_project(root)
         self.lock = threading.Lock()
+        self.directory_dialog = threading.Lock()
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -69,17 +73,24 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (HERE / "web" / asset).read_bytes(), content_type)
         elif url.path == "/api/project":
             self.json(200, self.server.project.graph)
-        elif url.path == "/api/source":
+        elif url.path in {"/api/source", "/api/dispatch"}:
             params = parse_qs(url.query)
-            try:
-                start = int(params["start"][0]) if "start" in params else None
-            except ValueError:
-                self.json(400, {"error": "源码行号无效"})
-                return
             project = self.server.project
             node_id = params.get("id", [""])[0]
             if params.get("project", [""])[0] != project.graph["path"]:
                 self.json(409, {"error": "当前项目已切换，请重新加载蓝图"})
+                return
+            if url.path == "/api/dispatch":
+                candidates = project.dispatch(node_id)
+                if candidates is None:
+                    self.json(404, {"error": "找不到要追踪的函数"})
+                else:
+                    self.json(200, {"calls": candidates})
+                return
+            try:
+                start = int(params["start"][0]) if "start" in params else None
+            except ValueError:
+                self.json(400, {"error": "源码行号无效"})
                 return
             preview = project.preview(node_id, start)
             if preview is None:
@@ -92,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return
-        if self.path != "/api/project":
+        if self.path not in {"/api/project", "/api/pick-directory"}:
             self.json(404, {"error": "页面不存在"})
             return
         if self.headers.get("Origin") != f"http://{self.server.address}":
@@ -108,6 +119,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             self.json(400, {"error": "项目路径请求无效"})
             return
+        if self.path == "/api/pick-directory":
+            self.pick_directory(data.get("path", ""))
+            return
         try:
             with self.server.lock:
                 current = self.server.project.graph["path"]
@@ -118,6 +132,26 @@ class Handler(BaseHTTPRequestHandler):
             self.json(400, {"error": "目录不存在或无法读取，请检查项目路径"})
             return
         self.json(200, project.graph)
+
+    def pick_directory(self, path):
+        if not self.server.directory_dialog.acquire(blocking=False):
+            self.json(409, {"error": "目录选择窗口已打开，请在系统窗口中完成选择"})
+            return
+        try:
+            start = Path(path).expanduser()
+            if not path or not start.is_dir():
+                start = Path(self.server.project.graph["path"])
+            result = subprocess.run(
+                [sys.executable, "-B", str(HERE / "picker.py"), str(start.absolute())],
+                capture_output=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            selected = json.loads(result.stdout)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            self.json(503, {"error": "无法打开系统目录选择窗口，请手动输入目录路径"})
+        else:
+            self.json(200, {"path": selected})
+        finally:
+            self.server.directory_dialog.release()
 
     def log_message(self, *_args):
         pass
