@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141517">
+  <title>Code Graph</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Code Graph</div>
+    <button type="button" class="button tree-toggle" id="tree-toggle" aria-controls="project-sidebar" aria-expanded="true">收起项目结构</button>
+    <span class="project-name" id="project-name">正在读取项目</span>
+    <div class="top-actions">
+      <button type="button" class="button" id="refresh">刷新蓝图</button>
+      <button type="button" class="button primary" id="open">打开项目</button>
+    </div>
+  </header>
+  <div class="workspace" aria-busy="true" id="workspace">
+    <aside class="sidebar" id="project-sidebar" aria-label="项目结构">
+      <div class="sidebar-head">
+        <h2>项目结构</h2>
+        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索文件、类或函数" placeholder="搜索文件、类或函数" autocomplete="off"><kbd>/</kbd></label>
+      </div>
+      <div class="tree" id="tree"></div>
+      <footer class="sidebar-foot"><span class="status-dot"></span>本地 Python 分析</footer>
+    </aside>
+    <main class="main">
+      <header class="graph-toolbar">
+        <h1 id="graph-context">模块关系</h1>
+        <div class="view-switch" aria-label="蓝图视图">
+          <button type="button" id="overview" aria-pressed="true">模块总览</button>
+          <button type="button" id="trace" aria-pressed="false" disabled>调用路径</button>
+        </div>
+        <fieldset class="edge-options" aria-label="显示的边">
+          <label><input id="show-calls" type="checkbox" checked><span class="line-key call"></span>调用</label>
+          <label><input id="show-imports" type="checkbox" checked><span class="line-key import"></span>导入</label>
+        </fieldset>
+        <div class="depth-control" id="depth-control" hidden>
+          <label for="depth">调用深度</label>
+          <select id="depth"><option value="1">1 跳</option><option value="2" selected>2 跳</option></select>
+        </div>
+      </header>
+      <div class="canvas">
+        <div class="canvas-tools" role="group" aria-label="图谱操作">
+          <div class="canvas-tool">
+            <button type="button" id="view-expand" aria-labelledby="expand-label" aria-describedby="expand-help" disabled>
+              <span class="tool-icon icon-expand" aria-hidden="true"></span>
+            </button>
+            <div class="tool-hint" role="tooltip">
+              <strong id="expand-label">展开模块</strong>
+              <span id="expand-help">查看选中节点的内部结构</span>
+            </div>
+          </div>
+          <div class="canvas-tool">
+            <button type="button" id="view-up" aria-labelledby="up-label" aria-describedby="up-help" disabled>
+              <span class="tool-icon icon-up" aria-hidden="true"></span>
+            </button>
+            <div class="tool-hint" role="tooltip">
+              <strong id="up-label">上一层</strong>
+              <span id="up-help">返回上一层图谱</span>
+            </div>
+          </div>
+          <div class="canvas-tool">
+            <button type="button" id="view-related" aria-labelledby="related-label" aria-describedby="related-help" disabled>
+              <span class="tool-icon icon-related" aria-hidden="true"></span>
+            </button>
+            <div class="tool-hint" role="tooltip">
+              <strong id="related-label">关联模块</strong>
+              <span id="related-help">查看所属模块的直接依赖和被依赖的模块</span>
+            </div>
+          </div>
+        </div>
+        <div class="viewport" id="viewport" tabindex="0" aria-label="结构图画布" aria-describedby="canvas-controls">
+          <div id="stage"></div>
+          <div class="canvas-empty" id="canvas-empty" hidden></div>
+        </div>
+        <div class="zoom" aria-label="画布缩放">
+          <button type="button" id="zoom-out" aria-label="缩小">−</button>
+          <span id="zoom-level"></span>
+          <button type="button" id="zoom-in" aria-label="放大">+</button>
+          <button type="button" id="zoom-fit" aria-label="适应画布">适应</button>
+        </div>
+      </div>
+      <footer class="graph-foot">
+        <span id="graph-caption" aria-live="polite"></span>
+        <span id="canvas-controls">中键拖动平移 · Ctrl + 滚轮缩放<span id="graph-tip"> · 箭头指向依赖方</span></span>
+      </footer>
+    </main>
+    <div class="pane-divider" id="pane-divider" role="separator" tabindex="0" aria-label="调整详情宽度" aria-orientation="vertical" aria-controls="inspector"></div>
+    <aside class="inspector" id="inspector" aria-label="阅读详情">
+      <header class="inspector-head">
+        <button type="button" id="detail-tab" aria-pressed="true">详情</button>
+        <button type="button" id="source-tab" aria-pressed="false" disabled>源码</button>
+      </header>
+      <div id="inspection" class="inspection"></div>
+    </aside>
+  </div>
+  <p class="notice" id="notice" role="status" hidden></p>
+  <dialog id="open-dialog">
+    <form id="project-form">
+      <h2>打开 Python 项目</h2>
+      <p>输入本机上的项目根目录。</p>
+      <label for="project-path">目录路径</label>
+      <input id="project-path" required spellcheck="false" placeholder="D:&#92;Projects&#92;my-project">
+      <p role="alert" class="form-error" id="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button" id="load-demo">打开示例</button>
+        <div></div>
+        <button type="button" class="button" id="cancel">取消</button>
+        <button type="submit" class="button primary" id="submit">打开项目</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

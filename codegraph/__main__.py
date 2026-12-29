@@ -1,0 +1,148 @@
+"""Run the Code Graph workbench on the local machine."""
+
+import argparse
+import json
+import socket
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from .indexer import index_project
+
+
+HERE = Path(__file__).resolve().parent
+DEMO = HERE.parent / "examples" / "parcel_flow"
+ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+}
+
+
+class Workbench(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def __init__(self, port, root):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.address = f"127.0.0.1:{self.server_port}"
+        self.project = index_project(root)
+        self.lock = threading.Lock()
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, status, content, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; style-src 'self'; object-src 'none'; "
+                         "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def json(self, status, value):
+        self.respond(status, json.dumps(value, ensure_ascii=False).encode(),
+                     "application/json; charset=utf-8")
+
+    def valid_host(self):
+        if self.headers.get("Host") == self.server.address:
+            return True
+        self.json(403, {"error": "请通过启动时显示的本地地址打开 Code Graph"})
+        return False
+
+    def do_GET(self):
+        if not self.valid_host():
+            return
+        url = urlsplit(self.path)
+        if url.path in ASSETS:
+            asset, content_type = ASSETS[url.path]
+            self.respond(200, (HERE / "web" / asset).read_bytes(), content_type)
+        elif url.path == "/api/project":
+            self.json(200, self.server.project.graph)
+        elif url.path == "/api/source":
+            params = parse_qs(url.query)
+            try:
+                start = int(params["start"][0]) if "start" in params else None
+            except ValueError:
+                self.json(400, {"error": "源码行号无效"})
+                return
+            project = self.server.project
+            node_id = params.get("id", [""])[0]
+            if params.get("project", [""])[0] != project.graph["path"]:
+                self.json(409, {"error": "当前项目已切换，请重新加载蓝图"})
+                return
+            preview = project.preview(node_id, start)
+            if preview is None:
+                self.json(404, {"error": "找不到源码位置"})
+                return
+            self.json(200, preview)
+        else:
+            self.json(404, {"error": "页面不存在"})
+
+    def do_POST(self):
+        if not self.valid_host():
+            return
+        if self.path != "/api/project":
+            self.json(404, {"error": "页面不存在"})
+            return
+        if self.headers.get("Origin") != f"http://{self.server.address}":
+            self.json(403, {"error": "请求来自非本地工作台页面"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            if not 0 < length <= 16000 or self.headers.get_content_type() != "application/json":
+                raise ValueError
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict) or not isinstance(data.get("path", ""), str):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            self.json(400, {"error": "项目路径请求无效"})
+            return
+        try:
+            with self.server.lock:
+                current = self.server.project.graph["path"]
+                root = DEMO if data.get("demo") is True else Path(data.get("path") or current).expanduser()
+                project = index_project(root)
+                self.server.project = project
+        except (OSError, RuntimeError, ValueError):
+            self.json(400, {"error": "目录不存在或无法读取，请检查项目路径"})
+            return
+        self.json(200, project.graph)
+
+    def log_message(self, *_args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="在浏览器里浏览 Python 项目的结构与调用关系")
+    parser.add_argument("project", nargs="?", type=Path, default=DEMO)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    try:
+        server = Workbench(args.port, args.project.expanduser())
+    except (OSError, RuntimeError, ValueError, OverflowError) as exc:
+        parser.exit(1, f"启动失败：{exc}\n")
+    with server:
+        url = f"http://{server.address}/"
+        print(f"Code Graph: {url}", flush=True)
+        if not args.no_browser:
+            threading.Timer(0.2, webbrowser.open, args=(url,)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
