@@ -11,7 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .indexer import index_project
+from .agent_api import PREFIX, AgentQuery, QueryError
+from .analysis import Analyzer
+from .precision import Precision
+from .workspace import index_workspace
 
 
 HERE = Path(__file__).resolve().parent
@@ -28,12 +31,14 @@ ASSETS = {
 class Workbench(ThreadingHTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, port, root):
+    def __init__(self, port, root, analyzer: Analyzer = index_workspace):
         super().__init__(("127.0.0.1", port), Handler)
         self.address = f"127.0.0.1:{self.server_port}"
-        self.project = index_project(root)
+        self.analyzer = analyzer
+        self.project = analyzer(root)
         self.lock = threading.Lock()
         self.directory_dialog = threading.Lock()
+        self.precision = Precision()
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -73,12 +78,27 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, (HERE / "web" / asset).read_bytes(), content_type)
         elif url.path == "/api/project":
             self.json(200, self.server.project.graph)
-        elif url.path in {"/api/source", "/api/dispatch"}:
+        elif url.path == PREFIX + "precision":
+            params = {key: values[0] for key, values in parse_qs(url.query).items()}
+            self.refine(params, start=False)
+        elif url.path.startswith(PREFIX):
+            query = AgentQuery(self.server.project, f"http://{self.server.address}", parse_qs(url.query))
+            try:
+                result = query.respond(url.path[len(PREFIX):])
+            except QueryError as error:
+                self.json(error.status, {"error": str(error)})
+            else:
+                self.json(200, result)
+        elif url.path in {"/api/source", "/api/dispatch", "/api/candidates"}:
             params = parse_qs(url.query)
             project = self.server.project
             node_id = params.get("id", [""])[0]
-            if params.get("project", [""])[0] != project.graph["path"]:
-                self.json(409, {"error": "当前项目已切换，请重新加载蓝图"})
+            revision = params.get("revision", [project.identity["revision"]])[0]
+            if params.get("project", [""])[0] != project.graph["path"] or revision != project.identity["revision"]:
+                self.json(409, {"error": "项目或图谱已更新，请重新加载蓝图"})
+                return
+            if url.path == "/api/candidates":
+                self.json(200, {"calls": project.candidates()})
                 return
             if url.path == "/api/dispatch":
                 candidates = project.dispatch(node_id)
@@ -103,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return
-        if self.path not in {"/api/project", "/api/pick-directory"}:
+        if self.path not in {"/api/project", "/api/pick-directory", PREFIX + "precision"}:
             self.json(404, {"error": "页面不存在"})
             return
         if self.headers.get("Origin") != f"http://{self.server.address}":
@@ -117,7 +137,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict) or not isinstance(data.get("path", ""), str):
                 raise ValueError
         except (ValueError, UnicodeError):
-            self.json(400, {"error": "项目路径请求无效"})
+            self.json(400, {"error": "请求内容无效"})
+            return
+        if self.path == PREFIX + "precision":
+            self.refine(data, start=True)
             return
         if self.path == "/api/pick-directory":
             self.pick_directory(data.get("path", ""))
@@ -126,12 +149,28 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock:
                 current = self.server.project.graph["path"]
                 root = DEMO if data.get("demo") is True else Path(data.get("path") or current).expanduser()
-                project = index_project(root)
+                project = self.server.analyzer(root)
                 self.server.project = project
         except (OSError, RuntimeError, ValueError):
             self.json(400, {"error": "目录不存在或无法读取，请检查项目路径"})
             return
         self.json(200, project.graph)
+
+    def refine(self, params, *, start):
+        index = self.server.project
+        if params.get("project") != index.identity["id"] or params.get("revision") != index.identity["revision"]:
+            self.json(409, {"error": "项目或图谱已更新，请重新查询"})
+            return
+        node_id = params.get("id")
+        node = index.nodes.get(node_id) if isinstance(node_id, str) else None
+        if node is None:
+            self.json(404, {"error": "找不到指定节点"})
+            return
+        if node["kind"] not in {"file", "function", "data"}:
+            self.json(400, {"error": "精查支持函数、数据和文件"})
+            return
+        report = self.server.precision.request(index, node, start=start)
+        self.json(200, {"apiVersion": 1, "project": index.identity, **report})
 
     def pick_directory(self, path):
         if not self.server.directory_dialog.acquire(blocking=False):
@@ -158,13 +197,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="在浏览器里浏览 Python 项目的结构与调用关系")
+    parser = argparse.ArgumentParser(description="在浏览器里浏览 Python、C++、JS 和 TS 项目的结构与调用关系")
     parser.add_argument("project", nargs="?", type=Path, default=DEMO)
+    parser.add_argument("--frontend-scope", type=Path, help="在项目内限定 JS/TS 扫描目录")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
-        server = Workbench(args.port, args.project.expanduser())
+        project = args.project.expanduser().resolve(strict=True)
+
+        def analyzer(path):
+            return index_workspace(path, frontend_scope=args.frontend_scope if path.resolve() == project else None)
+
+        server = Workbench(args.port, project, analyzer)
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         parser.exit(1, f"启动失败：{exc}\n")
     with server:

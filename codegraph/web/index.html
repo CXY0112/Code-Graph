@@ -15,6 +15,8 @@
     <span class="project-name" id="project-name">正在读取项目</span>
     <div class="top-actions">
       <button type="button" class="button" id="refresh">刷新蓝图</button>
+      <button type="button" class="button" id="analysis-mode" aria-pressed="false"
+              title="切换静态分析与动态调用候选">静态分析</button>
       <button type="button" class="button primary" id="open">打开项目</button>
     </div>
   </header>
@@ -22,10 +24,10 @@
     <aside class="sidebar" id="project-sidebar" aria-label="项目结构">
       <div class="sidebar-head">
         <h2>项目结构</h2>
-        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索文件、类或函数" placeholder="搜索文件、类或函数" autocomplete="off"><kbd>/</kbd></label>
+        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索代码或数据" placeholder="搜索代码或数据" autocomplete="off"><kbd>/</kbd></label>
       </div>
       <div class="tree" id="tree"></div>
-      <footer class="sidebar-foot"><span class="status-dot"></span>本地 Python 分析</footer>
+      <footer class="sidebar-foot"><span class="status-dot"></span><span id="sidebar-status">本地分析</span></footer>
     </aside>
     <main class="main">
       <header class="graph-toolbar">
@@ -35,14 +37,21 @@
           <button type="button" id="trace" aria-pressed="false" disabled>调用路径</button>
         </div>
         <fieldset class="edge-options" aria-label="显示的边">
-          <label><input id="show-calls" type="checkbox" checked><span class="line-key call"></span>调用</label>
-          <label><input id="show-imports" type="checkbox" checked><span class="line-key import"></span>导入</label>
+          <label><input id="show-calls" type="checkbox" checked>调用</label>
+          <label><input id="show-imports" type="checkbox" checked>导入</label>
+          <label><input id="show-data" type="checkbox">数据</label>
+          <label title="勾选后显示已隐藏的节点和边"><input id="show-hidden" type="checkbox"
+            aria-label="显示已隐藏的内容">隐藏</label>
+          <label hidden><input id="show-references" type="checkbox">引用</label>
+          <label hidden><input id="show-requests" type="checkbox" checked>请求</label>
+          <label hidden><input id="show-framework" type="checkbox" checked>框架</label>
         </fieldset>
         <div class="depth-control" id="depth-control" hidden>
           <label for="depth">调用深度</label>
-          <select id="depth"><option value="1">1 跳</option><option value="2" selected>2 跳</option></select>
+          <select id="depth"><option value="1">1 跳</option><option value="2" selected>2 跳</option>
+            <option value="3">3 跳</option><option value="4">4 跳</option><option value="5">5 跳</option></select>
         </div>
-        <span class="dispatch-legend" id="dispatch-legend" hidden><span class="line-key dynamic"></span>动态派发候选</span>
+        <span class="dispatch-legend" id="dispatch-legend" hidden>调用候选</span>
       </header>
       <div class="canvas">
         <div class="canvas-tools" role="group" aria-label="图谱操作">
@@ -69,14 +78,49 @@
               <span class="tool-icon icon-related" aria-hidden="true"></span>
             </button>
             <div class="tool-hint" role="tooltip">
-              <strong id="related-label">动态关联检测</strong>
-              <span id="related-help">在当前图谱补充所选对象的关系</span>
+              <strong id="related-label">聚焦当前节点</strong>
+              <span id="related-help">隐藏与所选内容不连通的节点</span>
+            </div>
+          </div>
+          <div class="canvas-tool">
+            <button type="button" id="view-hide" aria-labelledby="hide-label" aria-describedby="hide-help" disabled>
+              <span class="tool-icon icon-hide" aria-hidden="true"></span>
+            </button>
+            <div class="tool-hint" role="tooltip">
+              <strong id="hide-label">隐藏</strong>
+              <span id="hide-help">隐藏选中的节点或块及相关连线</span>
             </div>
           </div>
         </div>
         <div class="viewport" id="viewport" tabindex="0" aria-label="结构图画布" aria-describedby="canvas-controls">
           <div id="stage"></div>
           <div class="canvas-empty" id="canvas-empty" hidden></div>
+        </div>
+        <div class="canvas-dock" role="group" aria-label="画布辅助视图">
+          <div class="legend-control">
+            <button type="button" class="dock-button" aria-describedby="edge-legend">图例</button>
+            <dl class="canvas-popover edge-legend" id="edge-legend" role="tooltip">
+              <div><dt><span class="line-key call" aria-hidden="true"></span>调用</dt><dd>被调用方 → 调用方</dd></div>
+              <div><dt><span class="line-key import" aria-hidden="true"></span>导入</dt><dd>被导入方 → 导入方</dd></div>
+              <div><dt><span class="line-key read" aria-hidden="true"></span>读取</dt><dd>数据 → 读取方</dd></div>
+              <div><dt><span class="line-key write" aria-hidden="true"></span>写入</dt><dd>写入方 → 数据</dd></div>
+              <div><dt><span class="line-key dynamic" aria-hidden="true"></span>调用候选</dt><dd>动态模式中的可能调用</dd></div>
+              <div id="legend-reference" hidden><dt><span class="line-key reference" aria-hidden="true"></span>引用</dt><dd>定义 → 引用方</dd></div>
+              <div id="legend-request" hidden><dt><span class="line-key request" aria-hidden="true"></span>请求</dt><dd>处理方 → 请求方，虚线为候选</dd></div>
+              <div id="legend-framework" hidden><dt><span class="line-key framework" aria-hidden="true"></span>框架</dt><dd>组件、事件或路由的定义 → 使用方</dd></div>
+            </dl>
+          </div>
+          <div id="minimap-control">
+            <button type="button" class="dock-button" id="minimap-toggle" aria-pressed="false"
+                    aria-controls="minimap-panel">缩略图</button>
+            <button type="button" class="canvas-popover minimap" id="minimap-panel" aria-label="固定缩略图" hidden>
+              <span class="minimap-image" aria-hidden="true">
+                <canvas width="440" height="252"></canvas>
+                <span class="minimap-viewport" hidden></span>
+                <span class="minimap-empty" hidden>当前视图为空</span>
+              </span>
+            </button>
+          </div>
         </div>
         <div class="zoom" aria-label="画布缩放">
           <button type="button" id="zoom-out" aria-label="缩小">−</button>
@@ -87,7 +131,7 @@
       </div>
       <footer class="graph-foot">
         <span id="graph-caption" aria-live="polite"></span>
-        <span id="canvas-controls">中键拖动平移 · Ctrl + 滚轮缩放 · 箭头指向使用者</span>
+        <span id="canvas-controls">中键平移 · Ctrl + 滚轮缩放 · 写入方 → 数据 → 读取方</span>
       </footer>
     </main>
     <div class="pane-divider" id="pane-divider" role="separator" tabindex="0" aria-label="调整详情宽度" aria-orientation="vertical" aria-controls="inspector"></div>
@@ -95,14 +139,27 @@
       <header class="inspector-head">
         <button type="button" id="detail-tab" aria-pressed="true">详情</button>
         <button type="button" id="source-tab" aria-pressed="false" disabled>源码</button>
+        <button type="button" id="copy-reference" class="copy-reference" title="复制节点引用到 agent 上下文" disabled>复制引用</button>
       </header>
       <div id="inspection" class="inspection"></div>
     </aside>
   </div>
   <p class="notice" id="notice" role="status" hidden></p>
+  <div class="notice precision-notice" id="precision-notice" hidden>
+    <span id="precision-message" role="status"></span>
+    <button class="button" type="button" id="dismiss-precision">关闭</button>
+  </div>
+  <dialog id="reference-dialog">
+    <form method="dialog">
+      <h2>节点引用</h2>
+      <label for="reference-text">复制以下内容到 agent 上下文</label>
+      <textarea id="reference-text" readonly rows="8"></textarea>
+      <button class="button">关闭</button>
+    </form>
+  </dialog>
   <dialog id="open-dialog">
     <form id="project-form">
-      <h2>打开 Python 项目</h2>
+      <h2>打开项目</h2>
       <p>浏览或输入本机上的项目根目录。</p>
       <label for="project-path">目录路径</label>
       <div class="project-path-row">

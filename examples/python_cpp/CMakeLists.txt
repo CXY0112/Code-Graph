@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.18)
+project(CodeGraphPythonCpp LANGUAGES CXX)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(PYBIND11_FINDPYTHON ON)
+find_package(pybind11 CONFIG REQUIRED)
+pybind11_add_module(native_math native/bindings.cpp native/arithmetic.cpp)
+target_compile_features(native_math PRIVATE cxx_std_17)

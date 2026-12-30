@@ -1,41 +1,33 @@
 export const ROOT = "d:";
 
-export function hierarchy(symbols) {
-  const root = { id: ROOT, kind: "folder", name: "项目根目录", qualified: ".", fileCount: 0 };
-  const nodes = new Map([[ROOT, root]]);
+export function frontendNode(node) {
+  return node?.language === "javascript" || node?.language === "typescript";
+}
+
+export function fileMember(node) {
+  return node?.kind === "function" || (frontendNode(node) && ["class", "type", "variable", "route"].includes(node.kind));
+}
+
+export function hierarchy(graph) {
+  const nodes = new Map();
   const children = new Map();
-  const functions = new Map();
+  const members = new Map();
 
   function add(node) {
     nodes.set(node.id, node);
+    if (!node.parent) return;
     if (!children.has(node.parent)) children.set(node.parent, []);
     children.get(node.parent).push(node);
   }
 
-  for (const symbol of symbols) {
-    const file = `f:${symbol.path}`;
-    if (symbol.kind === "file") {
-      const segments = symbol.path.split("/").slice(0, -1);
-      root.fileCount += 1;
-      let parent = ROOT;
-      for (const [i, name] of segments.entries()) {
-        const qualified = segments.slice(0, i + 1).join("/");
-        const id = `d:${qualified}`;
-        if (!nodes.has(id)) add({ id, parent, kind: "folder", name, qualified, fileCount: 0 });
-        nodes.get(id).fileCount += 1;
-        parent = id;
-      }
-      add({ ...symbol, parent, file });
-    } else {
-      const node = { ...symbol, file };
-      add(node);
-      if (node.kind === "function") {
-        if (!functions.has(file)) functions.set(file, []);
-        functions.get(file).push(node);
-      }
+  for (const node of [...graph.folders, ...graph.nodes]) {
+    add(node);
+    if (fileMember(node)) {
+      if (!members.has(node.file)) members.set(node.file, []);
+      members.get(node.file).push(node);
     }
   }
-  return { nodes, children, functions };
+  return { nodes, children, members };
 }
 
 function sameLevel(index, ancestor) {
@@ -51,13 +43,15 @@ function sameLevel(index, ancestor) {
 
 function edgeBetween(edges, source, target, kind, dynamic = false) {
   if (!source || !target) return;
-  const key = JSON.stringify([source, target, dynamic]);
-  if (!edges.has(key)) edges.set(key, { source, target, calls: 0, imports: 0, dynamic });
-  edges.get(key)[kind] += 1;
+  const key = JSON.stringify([source, target, dynamic, kind === "calls" || kind === "imports" ? "dependency" : kind]);
+  if (!edges.has(key)) edges.set(key, { source, target, calls: 0, imports: 0, read: 0, write: 0, dynamic });
+  const edge = edges.get(key);
+  edge[kind] = (edge[kind] || 0) + 1;
 }
 
-function dependencies(graph, filters) {
-  return [["calls", graph.calls], ["imports", graph.imports]].filter(([kind]) => filters[kind]);
+export function dependencies(graph, filters) {
+  return ["calls", "imports", "references", "requests", "framework"].filter((kind) => filters[kind])
+    .map((kind) => [kind, graph[kind] || []]);
 }
 
 export function overview(index, graph, filters) {
@@ -67,10 +61,26 @@ export function overview(index, graph, filters) {
     for (const edge of relations) {
       const source = classify(edge.source)?.id;
       const target = classify(edge.target)?.id;
-      if (source !== target) edgeBetween(edges, source, target, kind);
+      if (source !== target) edgeBetween(edges, source, target, kind, edge.dynamic);
     }
   }
-  return { nodes: index.children.get(ROOT) || [], edges: [...edges.values()] };
+  const visible = new Set((index.children.get(ROOT) || []).map((node) => node.id));
+  const dataSites = new Map();
+  for (const site of filters.data ? graph.dataRelations || [] : []) {
+    const data = site.kind === "read" ? site.target : site.source;
+    if (!dataSites.has(data)) dataSites.set(data, []);
+    dataSites.get(data).push(site);
+  }
+  for (const [id, sites] of dataSites) {
+    if (new Set(sites.map((site) => classify(site.evidenceNode)?.id)).size < 2) continue;
+    visible.add(id);
+    for (const site of sites) {
+      const actor = classify(site.evidenceNode)?.id;
+      const [from, to] = site.kind === "read" ? [actor, id] : [id, actor];
+      edgeBetween(edges, from, to, site.kind);
+    }
+  }
+  return chart(index, visible, edges, new Map());
 }
 
 function addBlock(blocks, id, members, external) {
@@ -95,14 +105,14 @@ export function directory(index, graph, anchor, filters) {
   const edges = new Map();
 
   for (const file of direct.filter((node) => node.kind === "file")) {
-    const members = (index.functions.get(file.id) || []).map((fn) => fn.id);
+    const members = (index.members.get(file.id) || []).map((node) => node.id);
     addBlock(blocks, file.id, members, false);
     for (const id of members) visible.add(id);
   }
 
   function endpoint(id, local) {
     const node = index.nodes.get(id);
-    if (local) return local.kind === "file" && node.kind === "function" ? id : local.id;
+    if (local) return local.kind === "file" && fileMember(node) ? id : local.id;
     const file = index.nodes.get(node.file);
     const folder = file.parent;
     const block = blocks.get(folder) || addBlock(blocks, folder, [], true);
@@ -121,33 +131,130 @@ export function directory(index, graph, anchor, filters) {
       const from = endpoint(edge.source, source);
       const to = endpoint(edge.target, target);
       if (from !== to || (kind === "calls" && index.nodes.get(from).kind === "function")) {
-        edgeBetween(edges, from, to, kind);
+        edgeBetween(edges, from, to, kind, edge.dynamic);
       }
     }
+  }
+  const data = filters.data ? graph.dataRelations || [] : [];
+  const relevantData = new Set(data.flatMap(({ source, target, evidenceNode, kind }) => {
+    const id = kind === "read" ? target : source;
+    return classify(id) || classify(evidenceNode) ? [id] : [];
+  }));
+  for (const site of data) {
+    const id = site.kind === "read" ? site.target : site.source;
+    const code = site.evidenceNode;
+    const local = classify(code);
+    if (!relevantData.has(id)) continue;
+    visible.add(id);
+    const block = blocks.get(index.nodes.get(id).file);
+    if (block && !block.external) block.members.add(id);
+    const actor = endpoint(code, local);
+    const [from, to] = site.kind === "read" ? [actor, id] : [id, actor];
+    edgeBetween(edges, from, to, site.kind);
   }
   return chart(index, visible, edges, blocks);
 }
 
-export function fileView(index, graph, anchor) {
-  const visible = new Set((index.functions.get(anchor) || []).map((node) => node.id));
+export function fileView(index, graph, anchor, filters = { calls: true, data: true }) {
+  const visible = new Set((index.members.get(anchor) || []).map((node) => node.id));
   const blocks = new Map();
   const edges = new Map();
 
-  for (const { source, target } of graph.calls) {
-    const caller = index.nodes.get(source);
-    const callee = index.nodes.get(target);
-    if (caller?.kind !== "function" || callee?.kind !== "function") continue;
-    if (caller.file !== anchor && callee.file !== anchor) continue;
-    edgeBetween(edges, source, target, "calls");
-    for (const node of [caller, callee]) {
-      if (node.file === anchor) continue;
-      const block = blocks.get(node.file) || addBlock(blocks, node.file, [], true);
-      block.members.add(node.id);
-      visible.add(node.file);
-      visible.add(node.id);
+  function include(node) {
+    visible.add(node.id);
+    if (node.file === anchor || node.kind === "file") return;
+    const block = blocks.get(node.file) || addBlock(blocks, node.file, [], true);
+    block.members.add(node.id);
+    visible.add(node.file);
+  }
+
+  for (const [kind, sites] of dependencies(graph, { ...filters, imports: false })) {
+    for (const { source, target, dynamic } of sites) {
+      const from = index.nodes.get(source);
+      const to = index.nodes.get(target);
+      if (from?.file !== anchor && to?.file !== anchor) continue;
+      if (kind === "calls" && !frontendNode(from) && !frontendNode(to) && (!fileMember(from) || !fileMember(to))) continue;
+      include(from);
+      include(to);
+      edgeBetween(edges, source, target, kind, dynamic);
     }
   }
+  const sites = filters.data ? graph.dataRelations || [] : [];
+  const relevant = new Set(sites.flatMap(({ source, target, evidenceNode, kind }) => {
+    const data = kind === "read" ? target : source;
+    return [data, evidenceNode].some((id) => index.nodes.get(id)?.file === anchor) ? [data] : [];
+  }));
+  for (const { source, target, kind } of sites) {
+    if (!relevant.has(kind === "read" ? target : source)) continue;
+    include(index.nodes.get(source));
+    include(index.nodes.get(target));
+    edgeBetween(edges, source, target, kind);
+  }
   return chart(index, visible, edges, blocks);
+}
+
+export function hiddenContents(index, marked) {
+  const hidden = new Set(marked);
+  for (const id of hidden) {
+    for (const child of index.children.get(id) || []) hidden.add(child.id);
+  }
+  return hidden;
+}
+
+export function edgeIsVisible({ source, target }, hidden) {
+  return !hidden.has(source) && !hidden.has(target);
+}
+
+export function omitHidden(chart, hidden) {
+  if (!hidden.size) return chart;
+  return {
+    ...chart,
+    nodes: chart.nodes.filter(({ id }) => !hidden.has(id)),
+    edges: chart.edges.filter((edge) => edgeIsVisible(edge, hidden)),
+    blocks: (chart.blocks || []).filter(({ id }) => !hidden.has(id))
+      .map((block) => ({ ...block, members: block.members.filter((id) => !hidden.has(id)) })),
+  };
+}
+
+export function connectedChart(chart, anchor, index) {
+  if (!anchor) return null;
+  const groups = new Map((chart.blocks || []).map(({ id, members }) => [id, members]));
+  const members = new Set(groups.get(anchor));
+  const shown = new Set(chart.nodes.map(({ id }) => id));
+  const visible = new Set([anchor]);
+  const queue = [anchor];
+  // A selected file or class can be represented by its visible definitions.
+  for (const id of shown) {
+    let owner = index.nodes.get(id)?.parent;
+    while (owner && owner !== anchor) owner = index.nodes.get(owner)?.parent;
+    if (owner === anchor && (!groups.has(anchor) || members.has(id))) {
+      visible.add(id);
+      queue.push(id);
+    }
+  }
+  for (const id of members) {
+    if (!visible.has(id)) queue.push(id);
+    visible.add(id);
+  }
+  const adjacent = new Map();
+  for (const { source, target } of chart.edges) {
+    if (!adjacent.has(source)) adjacent.set(source, []);
+    if (!adjacent.has(target)) adjacent.set(target, []);
+    adjacent.get(source).push(target);
+    adjacent.get(target).push(source);
+  }
+  for (let i = 0; i < queue.length; i += 1) {
+    for (const next of adjacent.get(queue[i]) || []) {
+      if (visible.has(next)) continue;
+      visible.add(next);
+      queue.push(next);
+    }
+  }
+  const connected = new Set(visible);
+  for (const [id, members] of groups) {
+    if (members.some((member) => visible.has(member))) visible.add(id);
+  }
+  return { visible, connected };
 }
 
 export function relatedDependencies(index, graph, node) {
@@ -171,13 +278,21 @@ export function relatedDependencies(index, graph, node) {
   return [...edges.values()];
 }
 
-export function addRelatedDependencies(chart, index, detections, filters) {
+export function addRelatedDependencies(chart, index, detections, filters, openFile) {
   const idOf = ({ source, target, dynamic }) => JSON.stringify([source, target, Boolean(dynamic)]);
   const existing = new Map(chart.edges.map((edge) => [idOf(edge), edge]));
   const visible = new Set(chart.nodes.map((node) => node.id));
   const added = new Map();
   const placements = new Map();
   const nodes = [...chart.nodes];
+  const filesToGroup = new Map();
+
+  function reveal(id, anchor) {
+    if (visible.has(id)) return;
+    nodes.push(index.nodes.get(id));
+    visible.add(id);
+    placements.set(id, anchor);
+  }
 
   for (const [anchor, { edges, candidates }] of detections) {
     for (const edge of [...edges, ...candidates]) {
@@ -190,12 +305,43 @@ export function addRelatedDependencies(chart, index, detections, filters) {
       added.set(key, { ...edge, calls: Math.max(previous?.calls || 0, calls),
         imports: Math.max(previous?.imports || 0, imports), anchors: [...(previous?.anchors || []), anchor] });
       for (const id of [edge.source, edge.target]) {
-        if (visible.has(id)) continue;
-        nodes.push(index.nodes.get(id));
-        visible.add(id);
-        placements.set(id, anchor);
+        reveal(id, anchor);
+        const node = index.nodes.get(id);
+        if (node.kind === "function" && node.file !== openFile && !filesToGroup.has(node.file)) {
+          filesToGroup.set(node.file, anchor);
+        }
       }
     }
   }
-  return { nodes, edges: [...added.values()], placements };
+
+  const originalBlocks = chart.blocks || [];
+  // An added import can reveal a file whose functions were already visible in a call trace.
+  if (added.size) {
+    for (const node of nodes) {
+      if (node.kind === "function" && node.file !== openFile && placements.has(node.file)
+          && !filesToGroup.has(node.file)) filesToGroup.set(node.file, placements.get(node.file));
+    }
+  }
+  if (!filesToGroup.size) return { nodes, edges: [...added.values()], placements, blocks: originalBlocks };
+  const blocks = new Map();
+  const formerOwners = new Map();
+  for (const block of originalBlocks) {
+    addBlock(blocks, block.id, block.members, block.external);
+    for (const member of block.members) formerOwners.set(member, block.id);
+  }
+  for (const [file, anchor] of filesToGroup) {
+    reveal(file, anchor);
+    const parent = blocks.get(formerOwners.get(file));
+    if (!blocks.has(file)) addBlock(blocks, file, [], Boolean(openFile) || Boolean(parent?.external));
+    // The expanded file has its own block, so it leaves any enclosing folder's file list.
+    if (parent) {
+      parent.members.delete(file);
+      if (!parent.members.size) blocks.delete(parent.id);
+    }
+  }
+  for (const node of nodes) {
+    if (node.kind === "function" && filesToGroup.has(node.file)) blocks.get(node.file).members.add(node.id);
+  }
+  return { nodes, edges: [...added.values()], placements,
+    blocks: [...blocks.values()].map((block) => ({ ...block, members: [...block.members] })) };
 }

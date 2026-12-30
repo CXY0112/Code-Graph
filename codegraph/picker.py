@@ -10,7 +10,7 @@ def main():
     root.withdraw()
     root.attributes("-topmost", True)
     try:
-        path = filedialog.askdirectory(parent=root, title="选择 Python 项目目录",
+        path = filedialog.askdirectory(parent=root, title="选择项目目录",
                                        initialdir=sys.argv[1], mustexist=True)
     finally:
         root.destroy()

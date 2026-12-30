@@ -11,7 +11,7 @@ class InstanceCallsTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "sample.py").write_text(textwrap.dedent(code), encoding="utf-8")
-            return index_project(root)
+            return index_project(root, use_pycg=False)
 
     def edges(self, project, edges):
         return {(project.nodes[edge["source"]]["qualified"], project.nodes[edge["target"]]["qualified"])

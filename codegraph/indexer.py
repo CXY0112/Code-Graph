@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import ast
 import os
+import subprocess
 import tokenize
 import tomllib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from importlib.metadata import PackageNotFoundError
+from io import BytesIO
 from pathlib import Path, PurePosixPath
+from time import monotonic
 
+from . import data_flow, pycg_backend
+from .analysis import ProjectIndex
 from .dispatch import InstanceCalls
+from .python_layout import project_layout
 
 
 IGNORED_DIRS = {"__pycache__", "node_modules", "venv", "env", "build", "dist", "site-packages"}
@@ -27,6 +34,7 @@ class Scope:
     kind: str = "file"
     definition: ast.AST | None = None
     bindings: dict = field(default_factory=lambda: defaultdict(set))
+    globals: set = field(default_factory=set)
 
 
 @dataclass
@@ -38,44 +46,20 @@ class Source:
     lines: list[str]
     tree: ast.Module | None
     error: str = ""
+    content: bytes | None = None
+    project: str = ""
+    logical_path: str = ""
 
     @property
     def id(self):
         return f"f:{self.path}"
 
 
-@dataclass
-class Project:
-    graph: dict
-    sources: dict[str, Source]
-    nodes: dict[str, dict]
-    instance_calls: InstanceCalls
-
-    def dispatch(self, node_id: str):
-        node = self.nodes.get(node_id)
-        if not node or node["kind"] != "function":
-            return None
-        return self.instance_calls.related(node_id, node["name"])
-
-    def preview(self, node_id: str, start: int | None = None):
-        node = self.nodes.get(node_id)
-        if not node or "path" not in node:
-            return None
-        source = self.sources[node["path"]]
-        start = start or node["line"]
-        start = min(max(1, start), max(1, len(source.lines)))
-        end = min(start + 79, len(source.lines))
-        if start == node["line"]:
-            end = min(end, node["end"])
-        return {"path": source.path, "start": start, "end": end,
-                "total": len(source.lines), "lines": source.lines[start - 1:end]}
-
-
 def is_link(path: Path):
     return path.is_symlink() or path.is_junction()
 
 
-def discover(root: Path):
+def discover(root: Path, suffixes=frozenset({".py"}), *, limit=MAX_FILES, language="Python"):
     paths = []
     warnings = []
     used_bytes = 0
@@ -90,10 +74,10 @@ def discover(root: Path):
                             and name not in IGNORED_DIRS and not is_link(base / name))
         for name in sorted(files):
             path = base / name
-            if path.suffix != ".py" or name.startswith(".") or is_link(path):
+            if path.suffix.lower() not in suffixes or name.startswith(".") or is_link(path):
                 continue
-            if len(paths) == MAX_FILES:
-                warnings.append(f"已达到 {MAX_FILES} 个 Python 文件的扫描上限")
+            if len(paths) == limit:
+                warnings.append(f"已达到 {limit} 个 {language} 文件的扫描上限")
                 return paths, warnings
             relative = path.relative_to(root).as_posix()
             try:
@@ -114,14 +98,13 @@ def discover(root: Path):
 
 def load_sources(root: Path, paths: list[str]):
     pieces = {path: PurePosixPath(path).parts for path in paths}
-    logical = {path: parts[1:] if parts[0] == "src" and len(parts) > 1 else parts
-               for path, parts in pieces.items()}
-    top_folders = {parts[0] for parts in logical.values() if len(parts) > 1}
+    layout = project_layout(root)
+    logical = {path: layout(parts) for path, parts in pieces.items()}
+    top_folders = {parts[0] for _, parts in logical.values() if len(parts) > 1}
     single_package = len(top_folders) == 1
-    root_package = root.name if (root / "__init__.py").is_file() and root.name.isidentifier() else ""
     sources = {}
 
-    for path, parts in sorted(logical.items()):
+    for path, (project, parts) in sorted(logical.items()):
         stem = PurePosixPath(parts[-1]).stem
         package_file = stem == "__init__"
         module_parts = parts[:-1] if package_file else (*parts[:-1], stem)
@@ -133,20 +116,20 @@ def load_sources(root: Path, paths: list[str]):
         lines = []
         tree = None
         error = ""
+        content = None
         try:
-            with tokenize.open(root / path) as file:
-                source_text = file.read()
+            raw = (root / path).read_bytes()
+            encoding, _ = tokenize.detect_encoding(BytesIO(raw).readline)
+            source_text = raw.decode(encoding)
             lines = source_text.splitlines()
             tree = ast.parse(source_text, filename=path)
+            content = raw
         except SyntaxError as exc:
             error = f"第 {exc.lineno or 1} 行：{exc.msg}"
         except (OSError, UnicodeError, LookupError, RecursionError, ValueError):
             error = "文件无法读取或解析"
         module = ".".join(module_parts)
-        if root_package and pieces[path][0] != "src":
-            module = ".".join(part for part in (root_package, module) if part)
-            package = ".".join(part for part in (root_package, package) if part)
-        sources[path] = Source(path, module, package, group, lines, tree, error)
+        sources[path] = Source(path, module, package, group, lines, tree, error, content, project, "/".join(parts))
     return sources
 
 
@@ -173,6 +156,9 @@ class Collector(ast.NodeVisitor):
         self.imports = []
         self.pending_guards = []
         self.in_main = False
+        self.data_definitions = {}
+        self.data_fields = {}
+        self.data_accesses = []
 
     def bind(self, name, kind="unknown", target=""):
         self.scope.bindings[name].add((kind, target))
@@ -270,12 +256,68 @@ class Collector(ast.NodeVisitor):
     def visit_Name(self, node):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self.bind(node.id)
+        self.record_data(node)
+
+    def record_data(self, node, augmented=False):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and self.scope is self.root_scope:
+            self.data_definitions.setdefault(node.id, node.lineno)
+        self.data_accesses.append((self.scope, node, augmented))
+
+    def record_fields(self, targets, value):
+        if self.scope is not self.root_scope:
+            return
+        if isinstance(value, ast.Dict):
+            fields = [(key.value, key) for key in value.keys
+                      if isinstance(key, ast.Constant) and type(key.value) in (int, str)]
+        elif isinstance(value, (ast.List, ast.Tuple)):
+            fields = list(enumerate(value.elts))
+        else:
+            return
+        for target in targets:
+            if isinstance(target, ast.Name):
+                for key, item in fields:
+                    self.data_fields.setdefault((target.id, key), item)
+
+    def visit_Assign(self, node):
+        self.record_fields(node.targets, node.value)
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node):
+        self.record_fields([node.target], node.value)
+        if node.value is not None or not isinstance(node.target, ast.Name):
+            self.generic_visit(node)
+        else:
+            self.bind(node.target.id)
+            self.visit(node.annotation)
+
+    def visit_Attribute(self, node):
+        if isinstance(node.value, (ast.Attribute, ast.Name)):
+            self.record_data(node)
+        else:
+            self.visit(node.value)
+
+    def visit_Subscript(self, node):
+        if isinstance(node.value, (ast.Name, ast.Attribute)):
+            self.record_data(node)
+        else:
+            self.visit(node.value)
+        self.visit(node.slice)
+
+    def visit_AugAssign(self, node):
+        self.visit(node.value)
+        if isinstance(node.target, (ast.Name, ast.Attribute, ast.Subscript)):
+            self.visit(node.target)
+            self.record_data(node.target, augmented=True)
+        else:
+            self.visit(node.target)
 
     def visit_Global(self, node):
+        self.scope.globals.update(node.names)
+        self.visit_Nonlocal(node)
+
+    def visit_Nonlocal(self, node):
         for name in node.names:
             self.bind(name)
-
-    visit_Nonlocal = visit_Global
 
     def visit_ExceptHandler(self, node):
         if node.name:
@@ -324,39 +366,41 @@ class Resolver:
     def __init__(self, collectors):
         self.modules = defaultdict(list)
         self.scopes = {}
+        self.projects = {}
         for collector in collectors:
-            self.modules[collector.source.module].append(collector)
+            self.modules[collector.source.project, collector.source.module].append(collector)
             self.scopes.update(collector.scopes)
+            self.projects.update(dict.fromkeys(collector.scopes, collector.source.project))
 
-    def module(self, name):
-        matches = self.modules.get(name, ())
+    def module(self, name, project=""):
+        matches = self.modules.get((project, name), ())
         return matches[0] if len(matches) == 1 else None
 
-    def reference(self, bindings, attrs, visited):
+    def reference(self, bindings, attrs, visited, project=""):
         if len(bindings) != 1:
             return None
         kind, target = next(iter(bindings))
-        key = (kind, target, tuple(attrs))
+        key = (project, kind, target, tuple(attrs))
         if key in visited:
             return None
         visited.add(key)
         if kind in {"module", "imported"}:
-            return self.qualified(".".join([target, *attrs]), visited)
+            return self.qualified(".".join([target, *attrs]), project, visited)
         if kind in {"symbol", "receiver"} and attrs:
             scope = self.scopes[target]
             if scope.kind == "class":
-                return self.reference(scope.bindings.get(attrs[0], ()), attrs[1:], visited)
+                return self.reference(scope.bindings.get(attrs[0], ()), attrs[1:], visited, self.projects[target])
         if kind == "symbol" and not attrs:
             return target
         return None
 
-    def qualified(self, name, visited=None):
+    def qualified(self, name, project="", visited=None):
         parts = name.split(".")
         for end in range(len(parts) - 1, 0, -1):
-            module = self.module(".".join(parts[:end]))
+            module = self.module(".".join(parts[:end]), project)
             if module:
                 bindings = module.root_scope.bindings.get(parts[end], ())
-                return self.reference(bindings, parts[end + 1:], set() if visited is None else visited)
+                return self.reference(bindings, parts[end + 1:], set() if visited is None else visited, project)
         return None
 
     def resolve_call(self, scope, expression):
@@ -365,20 +409,20 @@ class Resolver:
             attrs.append(expression.attr)
             expression = expression.value
         if isinstance(expression, ast.Name):
-            return self.reference(lookup(scope, expression.id), attrs[::-1], set())
+            return self.reference(lookup(scope, expression.id), attrs[::-1], set(), self.projects[scope.owner])
         return None
 
-    def resolve_import(self, name):
+    def resolve_import(self, name, project=""):
         while name:
-            module = self.module(name)
+            module = self.module(name, project)
             if module:
                 return module.source.id
             name = name.rpartition(".")[0]
         return None
 
 
-def configured_entries(root, resolver):
-    path = root / "pyproject.toml"
+def configured_entries(root, resolver, project_path=""):
+    path = root / project_path / "pyproject.toml"
     if is_link(path):
         return []
     try:
@@ -392,23 +436,39 @@ def configured_entries(root, resolver):
     entries = []
     for name, value in sorted(scripts.items()):
         if isinstance(value, str) and ":" in value:
-            target = resolver.qualified(value.replace(":", ".", 1))
+            target = resolver.qualified(value.replace(":", ".", 1), project_path)
             if target:
                 entries.append({"id": target, "label": name, "reason": "pyproject.toml · project.scripts"})
     return entries
 
 
-def extract_relationships(collectors, nodes, resolver, instance_calls):
+def bridge_for(scope, expression, bindings):
+    attributes = []
+    while isinstance(expression, ast.Attribute):
+        attributes.append(expression.attr)
+        expression = expression.value
+    if not isinstance(expression, ast.Name):
+        return None
+    matches = lookup(scope, expression.id)
+    if len(matches) != 1:
+        return None
+    kind, name = next(iter(matches))
+    if kind in {"imported", "module"}:
+        return bindings.get(".".join([name, *reversed(attributes)]))
+
+
+def extract_relationships(collectors, nodes, resolver, instance_calls, bindings):
     calls = []
     imports = []
+    bridges = []
     unknown = defaultdict(list)
     entries = []
     for collector in collectors:
         file_id = collector.source.id
         for name, line in collector.imports:
-            target = resolver.resolve_import(name)
+            target = resolver.resolve_import(name, collector.source.project)
             if target and target != file_id:
-                imports.append({"source": file_id, "target": target, "line": line})
+                imports.append({"source": file_id, "target": target, "line": line, "analyzer": "python-ast"})
         guard_targets = set()
         for scope, call, in_main in collector.calls:
             target = resolver.resolve_call(scope, call.func)
@@ -416,11 +476,20 @@ def extract_relationships(collectors, nodes, resolver, instance_calls):
                 target = next(iter(instance_calls.methods(scope, call)), None)
             label = ast.unparse(call.func)[:160]
             if target:
-                calls.append({"source": scope.owner, "target": target, "line": call.lineno, "label": label})
+                calls.append({"source": scope.owner, "target": target, "line": call.lineno, "label": label,
+                              "column": call.col_offset, "endLine": call.end_lineno, "endColumn": call.end_col_offset,
+                              "analyzer": "python-ast"})
                 if in_main:
                     guard_targets.add(target)
             else:
-                unknown[scope.owner].append({"line": call.lineno, "label": label})
+                bridge = bridge_for(scope, call.func, bindings) if bindings else None
+                if bridge:
+                    bridges.append({"source": scope.owner, "target": bridge["target"], "line": call.lineno,
+                                    "column": call.col_offset, "endLine": call.end_lineno, "endColumn": call.end_col_offset,
+                                    "label": label, "analyzer": "pybind11", "bridge": bridge})
+                    continue
+                unknown[scope.owner].append({"line": call.lineno, "label": label, "column": call.col_offset,
+                                             "endLine": call.end_lineno, "endColumn": call.end_col_offset})
                 instance_calls.remember(scope, call, label)
         if collector.source.path.endswith("/__main__.py") or collector.source.path == "__main__.py":
             entries.append({"id": file_id, "label": collector.source.path, "reason": "Python 模块入口"})
@@ -428,7 +497,7 @@ def extract_relationships(collectors, nodes, resolver, instance_calls):
             entries.append({"id": target, "label": nodes[target]["qualified"], "reason": "__main__ 保护块内的调用"})
         if collector.pending_guards and not guard_targets:
             entries.append({"id": file_id, "label": collector.source.path, "reason": "__main__ 保护块"})
-    return calls, imports, unknown, entries
+    return calls, imports, unknown, entries, bridges
 
 
 def aggregate_groups(nodes, calls, imports):
@@ -443,7 +512,51 @@ def aggregate_groups(nodes, calls, imports):
             for (source, target), counts in sorted(edges.items())]
 
 
-def index_project(root: Path):
+def run_pycg(projects, nodes, calls, fallback, warnings):
+    by_project = {file: project for project, sources in projects.items() for file in sources}
+    static = defaultdict(list)
+    for call in calls:
+        static[by_project[nodes[call["source"]]["path"]]].append(call)
+    deadline = monotonic() + pycg_backend.TIMEOUT
+    resolved = []
+    candidates = {}
+    candidate_sites = []
+    active = False
+    for project, sources in projects.items():
+        try:
+            budget = deadline - monotonic()
+            if budget <= 0:
+                raise subprocess.TimeoutExpired("PyCG", pycg_backend.TIMEOUT)
+            report, originals = pycg_backend.run(sources, timeout=budget)
+            result = pycg_backend.Calls(report, originals, nodes, static[project])
+        except PackageNotFoundError:
+            warnings.append("未安装 PyCG，已使用内置分析器。请安装 requirements.txt 中的依赖。")
+            return calls, fallback.related, fallback.candidates, False
+        except subprocess.TimeoutExpired:
+            warnings.append(f"{project or '项目根目录'}：PyCG 分析超时，已使用内置分析器。")
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+            detail = f"（{error}）" if isinstance(error, ValueError) and not isinstance(error, UnicodeError) else ""
+            warnings.append(f"{project or '项目根目录'}：PyCG 分析失败{detail}，已使用内置分析器。")
+        else:
+            for path in sources:
+                candidates[path] = result.related
+            candidate_sites.extend(result.sites)
+            resolved.extend(result.resolved)
+            active = True
+            continue
+        resolved.extend(static[project])
+
+    def related(node_id, name):
+        return candidates.get(nodes[node_id]["path"], fallback.related)(node_id, name)
+
+    def all_candidates():
+        covered = {owner for owner in fallback.unresolved_by_owner if nodes[owner]["path"] in candidates}
+        return [*candidate_sites, *fallback.candidates(covered)]
+
+    return resolved, related, all_candidates, active
+
+
+def index_project(root: Path, *, use_pycg: bool = True, bindings=None) -> ProjectIndex:
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("请选择 Python 项目目录")
@@ -478,16 +591,36 @@ def index_project(root: Path):
             collectors.append(collector)
     resolver = Resolver(collectors)
     instance_calls = InstanceCalls(resolver)
-    calls, imports, unknown, detected_entries = extract_relationships(collectors, nodes, resolver, instance_calls)
+    calls, imports, unknown, detected_entries, bridges = extract_relationships(
+        collectors, nodes, resolver, instance_calls, bindings)
+    data_relations = data_flow.accesses(collectors, resolver, nodes)
+    analyzer = "python-ast"
+    analyzer_version = None
+    method_candidates = instance_calls.related
+    all_candidates = instance_calls.candidates
+    projects = defaultdict(dict)
+    for path, source in sources.items():
+        projects[source.project][path] = source
+    if use_pycg and projects:
+        calls, method_candidates, all_candidates, active = run_pycg(projects, nodes, calls, instance_calls, warnings)
+        if active:
+            analyzer = "pycg"
+            analyzer_version = pycg_backend.VERSION
     entries = {}
-    for entry in [*configured_entries(root, resolver), *detected_entries]:
+    configured = [entry for project in projects for entry in configured_entries(root, resolver, project)]
+    for entry in [*configured, *detected_entries]:
         entries.setdefault(entry["id"], entry)
     graph = {
         "name": root.name or str(root), "path": str(root),
         "groups": sorted(groups.values(), key=lambda item: item["name"]),
         "nodes": list(nodes.values()), "calls": calls, "imports": imports,
+        "dataRelations": data_relations,
         "groupEdges": aggregate_groups(nodes, calls, imports),
         "entries": list(entries.values()), "unknown": dict(unknown),
         "warnings": warnings,
     }
-    return Project(graph, sources, nodes, instance_calls)
+    if bridges:
+        graph["bridgeCalls"] = bridges
+    return ProjectIndex(graph, {path: source.lines for path, source in sources.items()},
+                        language="python", analyzer=analyzer, analyzer_version=analyzer_version,
+                        method_candidates=method_candidates, candidate_calls=all_candidates, python_sources=sources)

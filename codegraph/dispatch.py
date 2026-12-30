@@ -136,11 +136,19 @@ class InstanceCalls:
             if key in seen:
                 continue
             seen.add(key)
-            for target in sorted(self.methods(scope, call, possible=True)):
-                if scope.owner == anchor or target == anchor:
-                    edges.append({"source": scope.owner, "target": target, "line": call.lineno,
-                                  "label": label, "dynamic": True})
+            edges.extend(edge for edge in self.candidates_at(scope, call, label)
+                         if scope.owner == anchor or edge["target"] == anchor)
         return edges
+
+    def candidates_at(self, scope, call, label):
+        for target in sorted(self.methods(scope, call, possible=True)):
+            yield {"source": scope.owner, "target": target, "line": call.lineno, "column": call.col_offset,
+                   "endLine": call.end_lineno, "endColumn": call.end_col_offset,
+                   "label": label, "dynamic": True, "analyzer": "python-ast"}
+
+    def candidates(self, exclude=()):
+        return [edge for owner, sites in self.unresolved_by_owner.items() if owner not in exclude
+                for scope, call, label in sites for edge in self.candidates_at(scope, call, label)]
 
     def methods(self, scope, call, possible=False):
         if not isinstance(call.func, ast.Attribute):
@@ -159,7 +167,7 @@ class InstanceCalls:
             seen.add(owner)
             scope = self.scopes[owner]
             if name in scope.bindings:
-                target = self.resolver.reference(scope.bindings[name], (), set())
+                target = self.resolver.reference(scope.bindings[name], (), set(), self.resolver.projects[scope.owner])
                 return target if target and self.scopes[target].kind == "function" else None
             bases = scope.definition.bases
             owner = self.resolve_class(scope.parent, bases[0]) if len(bases) == 1 else None

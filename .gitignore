@@ -1,3 +1,5 @@
 __pycache__/
 *.py[cod]
 /Code Graph初步设想.md
+/examples/python_cpp/build/
+/node_modules/

@@ -19,8 +19,9 @@ export function element(tag, className, value) {
   return node;
 }
 
-export function kindIcon(kind) {
-  const labels = { folder: "▦", file: "py", class: "C", function: "ƒ" };
+export function kindIcon(kind, language) {
+  const extensions = { cpp: "C++", python: "py", typescript: "TS", javascript: "JS" };
+  const labels = { folder: "▦", file: extensions[language], class: "C", function: "ƒ", data: "D", type: "T", variable: "v", route: "↗" };
   const icon = element("span", `kind ${kind}`, labels[kind]);
   icon.setAttribute("aria-hidden", "true");
   return icon;
@@ -98,7 +99,7 @@ function layout(nodes, edges, ranks, sizes = new Map()) {
   return positions;
 }
 
-function blockLayout(nodes, edges, blocks, ranks) {
+function blockMetrics(blocks) {
   const owners = new Map();
   const sizes = new Map();
   for (const { id, members } of blocks) {
@@ -111,6 +112,21 @@ function blockLayout(nodes, edges, blocks, ranks) {
       height: 2 * BLOCK_PADDING + CARD_HEIGHT + rows * (CARD_HEIGHT + MEMBER_GAP),
     });
   }
+  return { owners, sizes };
+}
+
+function positionMembers(positions, { id, members }, { columns }) {
+  const header = positions.get(id);
+  for (const [index, member] of members.entries()) {
+    positions.set(member, {
+      x: header.x + (index % columns) * (CARD_WIDTH + MEMBER_GAP),
+      y: header.y + (1 + Math.floor(index / columns)) * (CARD_HEIGHT + MEMBER_GAP),
+    });
+  }
+}
+
+function blockLayout(nodes, edges, blocks, ranks) {
+  const { owners, sizes } = blockMetrics(blocks);
   const projected = new Map();
   for (const edge of edges) {
     const source = owners.get(edge.source) || edge.source;
@@ -119,49 +135,44 @@ function blockLayout(nodes, edges, blocks, ranks) {
   }
   const representatives = nodes.filter((node) => !owners.has(node.id));
   const positions = layout(representatives, [...projected.values()], ranks, sizes);
-  for (const { id, members } of blocks) {
-    const origin = positions.get(id);
-    const { columns } = sizes.get(id);
-    const header = { x: origin.x + BLOCK_PADDING, y: origin.y + BLOCK_PADDING };
-    positions.set(id, header);
-    for (const [index, member] of members.entries()) {
-      positions.set(member, {
-        x: header.x + (index % columns) * (CARD_WIDTH + MEMBER_GAP),
-        y: header.y + (1 + Math.floor(index / columns)) * (CARD_HEIGHT + MEMBER_GAP),
-      });
-    }
+  for (const block of blocks) {
+    const origin = positions.get(block.id);
+    positions.set(block.id, { x: origin.x + BLOCK_PADDING, y: origin.y + BLOCK_PADDING });
+    positionMembers(positions, block, sizes.get(block.id));
   }
   return { positions, owners, sizes };
 }
 
-function placeRelated(positions, sizes, placements, custom, previous) {
+function placeRelated(positions, sizes, placements, custom, previous, preferred) {
   const occupied = [];
-  function reserve(id, { x, y }) {
+  function bounds(id, { x, y }) {
     const block = sizes.get(id);
     const left = x - (block ? BLOCK_PADDING : 0);
     const top = y - (block ? BLOCK_PADDING : 0);
-    occupied.push({ left, top, right: left + (block?.width ?? CARD_WIDTH),
-      bottom: top + (block?.height ?? CARD_HEIGHT) });
+    return { left, top, right: left + (block?.width ?? CARD_WIDTH),
+      bottom: top + (block?.height ?? CARD_HEIGHT) };
   }
-  function available({ x, y }) {
-    return !occupied.some(({ left, top, right, bottom }) => x < right + MEMBER_GAP
-      && x + CARD_WIDTH + MEMBER_GAP > left && y < bottom + MEMBER_GAP && y + CARD_HEIGHT + MEMBER_GAP > top);
+  function available(id, point) {
+    const card = bounds(id, point);
+    return !occupied.some(({ left, top, right, bottom }) => card.left < right + MEMBER_GAP
+      && card.right + MEMBER_GAP > left && card.top < bottom + MEMBER_GAP && card.bottom + MEMBER_GAP > top);
   }
-  for (const [id, point] of positions) reserve(id, point);
+  for (const [id, point] of positions) occupied.push(bounds(id, point));
   // Retain manually placed cards and previous detection results before placing new ones.
   for (const id of placements.keys()) {
     const moved = custom.get(id);
-    const old = previous?.get(id);
-    const point = moved || (old && available(old) ? old : null);
+    const old = moved || previous?.get(id) || preferred.get(id);
+    const point = old && ((!sizes.has(id) && moved) || available(id, old)) ? old : null;
     if (point) {
       positions.set(id, { ...point });
-      reserve(id, point);
+      occupied.push(bounds(id, point));
     }
   }
   const slots = new Map();
   for (const [id, anchor] of placements) {
     if (positions.has(id)) continue;
-    const origin = positions.get(anchor) || positions.values().next().value || { x: PADDING, y: PADDING };
+    const origin = positions.get(anchor) || previous?.get(anchor) || preferred.get(anchor)
+      || positions.values().next().value || { x: PADDING, y: PADDING };
     let slot = slots.get(anchor) || 0;
     let point;
     do {
@@ -169,11 +180,63 @@ function placeRelated(positions, sizes, placements, custom, previous) {
       point = { x: origin.x + (Math.floor(slot / 7) + 1) * (CARD_WIDTH + COLUMN_GAP),
         y: origin.y + (row % 2 ? -(row + 1) / 2 : row / 2) * (CARD_HEIGHT + ROW_GAP) };
       slot += 1;
-    } while (!available(point));
+    } while (!available(id, point));
     slots.set(anchor, slot);
     positions.set(id, point);
-    reserve(id, point);
+    occupied.push(bounds(id, point));
   }
+}
+
+function addRelatedLayout(arrangement, baseBlocks, added, custom, previous, previousOwners) {
+  const { positions } = arrangement;
+  if (added.blocks === baseBlocks || (!added.blocks.length && !baseBlocks.length)) {
+    placeRelated(positions, arrangement.sizes, added.placements, custom, previous, new Map());
+    return { ...arrangement, changed: false };
+  }
+  const { owners, sizes } = blockMetrics(added.blocks);
+  const oldMembers = new Map(baseBlocks.map((block) => [block.id, block.members]));
+  const changed = added.blocks.filter((block) => {
+    const old = oldMembers.get(block.id);
+    return !old || old.length !== block.members.length || old.some((member, i) => member !== block.members[i]);
+  });
+  const preferred = new Map(positions);
+  const placements = new Map();
+  for (const block of changed) {
+    positions.delete(block.id);
+    placements.set(block.id, added.placements.get(block.id) || block.id);
+    for (const member of block.members) positions.delete(member);
+  }
+  for (const id of positions.keys()) {
+    if (arrangement.owners.get(id) === owners.get(id)) continue;
+    positions.delete(id);
+    if (!owners.has(id)) placements.set(id, id);
+  }
+  for (const [id, anchor] of added.placements) {
+    if (!owners.has(id) && !positions.has(id)) placements.set(id, owners.get(anchor) || anchor);
+  }
+  placeRelated(positions, sizes, placements, custom, previous, preferred);
+  for (const block of changed) {
+    const size = sizes.get(block.id);
+    positionMembers(positions, block, size);
+    const header = positions.get(block.id);
+    const old = previous?.get(block.id);
+    if (!old) continue;
+    for (const member of block.members) {
+      const moved = custom.get(member);
+      if (!moved || previousOwners?.get(member) !== block.id) continue;
+      const dx = moved.x - old.x;
+      const dy = moved.y - old.y;
+      if (dx < 0 || dx + CARD_WIDTH > size.width - 2 * BLOCK_PADDING
+          || dy < CARD_HEIGHT + 8 || dy + CARD_HEIGHT > size.height - 2 * BLOCK_PADDING) continue;
+      const point = { x: header.x + dx, y: header.y + dy };
+      if (block.members.some((other) => {
+        const position = positions.get(other);
+        return other !== member && Math.abs(point.x - position.x) < CARD_WIDTH && Math.abs(point.y - position.y) < CARD_HEIGHT;
+      })) continue;
+      positions.set(member, point);
+    }
+  }
+  return { owners, sizes, changed: Boolean(changed.length) };
 }
 
 const NORMALS = { left: [-1, 0], right: [1, 0], top: [0, -1], bottom: [0, 1] };
@@ -357,18 +420,142 @@ function geometry(start, end, boxes, index) {
   return { d: `${begin} ${segment(start, end, out, into, distance)}`, points: [start, end] };
 }
 
+export class Minimap {
+  constructor(control, toggle, panel) {
+    this.panel = panel;
+    this.toggle = toggle;
+    this.bitmap = panel.querySelector("canvas");
+    this.outline = panel.querySelector(".minimap-viewport");
+    this.empty = panel.querySelector(".minimap-empty");
+    this.pinned = false;
+    this.preview = false;
+    this.frame = 0;
+    control.addEventListener("pointerenter", ({ pointerType }) => {
+      if (pointerType === "touch") return;
+      this.preview = true;
+      this.updatePanel();
+    });
+    control.addEventListener("pointerleave", () => {
+      this.preview = false;
+      this.updatePanel();
+    });
+    for (const button of [toggle, panel]) {
+      button.addEventListener("click", () => this.pinned ? this.dismiss() : this.pin());
+    }
+  }
+
+  pin() {
+    this.pinned = true;
+    this.updatePanel();
+  }
+
+  dismiss() {
+    if (this.panel.hidden) return;
+    this.pinned = false;
+    this.preview = false;
+    if (document.activeElement === this.panel) this.toggle.focus({ preventScroll: true });
+    this.updatePanel();
+  }
+
+  updatePanel() {
+    this.toggle.setAttribute("aria-pressed", String(this.pinned));
+    this.panel.setAttribute("aria-label", this.pinned ? "收起缩略图" : "固定缩略图");
+    this.panel.hidden = !this.pinned && !this.preview;
+    this.schedule();
+  }
+
+  setGraph(scene) {
+    this.scene = scene;
+    this.dirty = true;
+    this.schedule();
+  }
+
+  setCamera(camera, width, height) {
+    this.camera = { ...camera, width, height };
+    this.schedule();
+  }
+
+  schedule() {
+    if (this.panel.hidden || this.frame) return;
+    this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      if (this.panel.hidden) return;
+      if (this.dirty) this.drawGraph();
+      this.drawViewport();
+    });
+  }
+
+  drawGraph() {
+    const { width, height } = this.bitmap;
+    const context = this.bitmap.getContext("2d");
+    context.resetTransform();
+    context.clearRect(0, 0, width, height);
+    this.dirty = false;
+    this.projection = null;
+    this.empty.hidden = Boolean(this.scene);
+    if (!this.scene) return;
+
+    const { bounds, blocks, nodes, positions } = this.scene;
+    const graphWidth = bounds.right - bounds.left;
+    const graphHeight = bounds.bottom - bounds.top;
+    const scale = Math.min((width - 32) / graphWidth, (height - 32) / graphHeight);
+    const x = (width - graphWidth * scale) / 2 - bounds.left * scale;
+    const y = (height - graphHeight * scale) / 2 - bounds.top * scale;
+    this.projection = { x, y, scale };
+    context.setTransform(scale, 0, 0, scale, x, y);
+
+    for (const block of blocks.values()) {
+      const header = positions.get(block.id);
+      context.fillStyle = block.external ? "#3f344d" : "#263c40";
+      context.fillRect(header.x - BLOCK_PADDING, header.y - BLOCK_PADDING, block.width, block.height);
+    }
+    const cardColors = { folder: "#9aaac0", function: "#739cc5", data: "#5da49c" };
+    for (const { id, kind } of nodes) {
+      const { x: left, y: top } = positions.get(id);
+      context.fillStyle = cardColors[kind] || "#758195";
+      context.fillRect(left, top, CARD_WIDTH, blocks.has(id) ? CARD_HEIGHT / 3 : CARD_HEIGHT);
+    }
+  }
+
+  drawViewport() {
+    if (!this.projection || !this.camera) {
+      this.outline.hidden = true;
+      return;
+    }
+    const { width, height } = this.bitmap;
+    const { x, y, scale } = this.camera;
+    const projection = this.projection;
+    const ratio = projection.scale / scale;
+    const left = projection.x - x * ratio;
+    const top = projection.y - y * ratio;
+    const clip = (value, limit) => Math.max(0, Math.min(value, limit));
+    const x1 = clip(left, width);
+    const y1 = clip(top, height);
+    const x2 = clip(left + this.camera.width * ratio, width);
+    const y2 = clip(top + this.camera.height * ratio, height);
+    this.outline.hidden = x1 >= x2 || y1 >= y2;
+    if (this.outline.hidden) return;
+    this.outline.style.left = `${x1 / width * 100}%`;
+    this.outline.style.top = `${y1 / height * 100}%`;
+    this.outline.style.width = `${(x2 - x1) / width * 100}%`;
+    this.outline.style.height = `${(y2 - y1) / height * 100}%`;
+  }
+}
+
 export class Canvas {
-  constructor(viewport, stage, onSelect, zoomLevel) {
+  constructor(viewport, stage, { onSelect, onExpand, zoomLevel, minimap }) {
     this.viewport = viewport;
     this.stage = stage;
     this.onSelect = onSelect;
     this.zoomLevel = zoomLevel;
+    this.minimap = minimap;
     this.camera = { x: 0, y: 0, scale: 1 };
     this.fitted = false;
     this.drag = null;
     this.layouts = new Map();
     new ResizeObserver(() => {
       if (this.fitted) this.fit();
+      else this.updateMinimapCamera();
     }).observe(viewport);
     viewport.addEventListener("pointerdown", (event) => this.startPan(event));
     viewport.addEventListener("pointermove", (event) => this.movePan(event));
@@ -387,52 +574,69 @@ export class Canvas {
     }, { passive: false });
     viewport.addEventListener("keydown", (event) => this.onKey(event));
     viewport.addEventListener("click", (event) => {
-      if (this.suppressClick && event.detail > 0) event.stopPropagation();
+      if (this.suppressClick && event.detail > 0) {
+        event.stopPropagation();
+        return;
+      }
+      if (!event.target.closest(".graph-node")) this.onSelect("");
     }, { capture: true });
+    viewport.addEventListener("dblclick", (event) => {
+      const card = event.target.closest(".graph-node");
+      if (card && !this.suppressClick) onExpand(card.dataset.id);
+    });
     stage.addEventListener("focusin", (event) => {
       if (event.target.matches(".graph-node:focus-visible")) this.reveal(event.target.dataset.id);
     });
   }
 
-  render(baseNodes, baseEdges, { key, selected, ranks, blocks = [], added, subtitle, reset = false, restoreCamera, keepCamera }) {
-    const nodes = added.nodes;
+  render(baseNodes, baseEdges, { key, selected, ranks, blocks = [], added, subtitle, reset = false, restoreCamera,
+    keepCamera, shown, shownEdges, marked }) {
     const restoreFocus = this.stage.contains(document.activeElement) ? document.activeElement.dataset.id : "";
-    const needsInitialFrame = reset || !this.world;
+    const needsInitialFrame = reset || (!this.world && !keepCamera);
     this.finishDrag();
     this.stage.replaceChildren();
     this.world = null;
     this.cards = new Map();
     this.lines = [];
     this.blocks = new Map();
-    if (!nodes.length) {
+    if (!shown.length) {
       this.zoomLevel.textContent = "";
+      this.minimap?.setGraph(null);
       return;
     }
     const previousPositions = this.layoutKey === key ? this.positions : null;
+    const previousOwners = this.layoutKey === key ? this.owners : null;
     this.layoutKey = key;
-    const arrangement = blockLayout(baseNodes, baseEdges, blocks, ranks);
+    const arrangement = blockLayout(baseNodes, baseEdges.filter((edge) => !edge.dynamic), blocks, ranks);
     this.positions = arrangement.positions;
-    this.owners = arrangement.owners;
     if (!this.layouts.has(key)) this.layouts.set(key, new Map());
     this.customPositions = this.layouts.get(key);
     for (const id of this.positions.keys()) {
       const moved = this.customPositions.get(id);
       if (moved) this.positions.set(id, { ...moved });
     }
-    placeRelated(this.positions, arrangement.sizes, added.placements, this.customPositions, previousPositions);
+    const related = addRelatedLayout(arrangement, blocks, added, this.customPositions, previousPositions, previousOwners);
+    this.owners = related.owners;
+    this.displayNodes = shown;
+    this.displayed = new Set(shown.map(({ id }) => id));
     const world = element("div", "world");
-    for (const block of blocks) {
+    for (const block of added.blocks) {
+      if (!this.displayed.has(block.id)) continue;
       const surface = element("div", `graph-block${block.external ? " external" : ""}`);
+      surface.classList.toggle("temporarily-hidden", marked.has(block.id));
       surface.dataset.block = block.id;
       surface.setAttribute("aria-hidden", "true");
-      this.blocks.set(block.id, { ...block, ...arrangement.sizes.get(block.id), surface });
+      const members = block.members.filter((id) => this.displayed.has(id));
+      this.blocks.set(block.id, { ...block, members, ...related.sizes.get(block.id), surface });
       this.placeBlock(this.blocks.get(block.id));
       world.append(surface);
     }
     const wires = svg("svg", { class: "wires", width: 1, height: 1, "aria-hidden": "true" });
     const defs = svg("defs", {});
-    for (const [kind, color] of [["call", "#647993"], ["import", "#858c9a"], ["active", "#83bfff"], ["muted", "#333d4b"],
-      ["dynamic", "#f2b660"], ["dynamic-muted", "#9c763c"]]) {
+    for (const [kind, color] of [["call", "var(--edge-call)"], ["import", "var(--edge-import)"],
+      ["active", "var(--accent)"], ["muted", "#333d4b"], ["dynamic", "var(--edge-dynamic)"], ["dynamic-muted", "#9c763c"],
+      ["read", "var(--edge-read)"], ["write", "var(--edge-write)"], ["reference", "var(--edge-reference)"],
+      ["request", "var(--edge-request)"], ["request-candidate", "var(--edge-request)"], ["framework", "var(--edge-framework)"]]) {
       const marker = svg("marker", { id: `arrow-${kind}`, markerWidth: 7, markerHeight: 7,
         markerUnits: "userSpaceOnUse", refX: 5, refY: 3, orient: "auto", viewBox: "0 0 6 6" });
       marker.append(svg("path", { fill: color, d: "M 0 0 L 6 3 L 0 6 Z" }));
@@ -442,8 +646,10 @@ export class Canvas {
     this.wireBase = svg("g", {});
     this.wireActive = svg("g", {});
     wires.append(this.wireBase, this.wireActive);
-    this.lines = [...baseEdges, ...added.edges].map(({ source: consumer, target: provider, calls, dynamic, anchors }) => {
-      const kind = dynamic ? "dynamic" : calls ? "call" : "import";
+    this.lines = shownEdges.map(({ source: consumer, target: provider, calls, dynamic, anchors, read, write, references, requests, framework }) => {
+      const kind = requests ? (dynamic ? "request-candidate" : "request")
+        : framework ? "framework" : dynamic ? "dynamic" : read ? "read" : write ? "write"
+          : references ? "reference" : calls ? "call" : "import";
       const path = svg("path", { class: `wire ${kind}`, "marker-end": `url(#arrow-${kind})` });
       this.wireBase.append(path);
       return { source: provider, target: consumer, kind, path, anchors };
@@ -451,8 +657,10 @@ export class Canvas {
     this.updateWires();
     world.append(wires);
     let refocus = null;
-    for (const node of nodes) {
+    for (const node of shown) {
       const button = element("button", "graph-node");
+      button.classList.toggle("data-node", node.kind === "data");
+      button.classList.toggle("temporarily-hidden", marked.has(node.id));
       const block = this.blocks.get(node.id);
       if (block) {
         button.classList.add("block-title");
@@ -465,12 +673,13 @@ export class Canvas {
       this.cards.set(node.id, button);
       button.title = node.path || node.qualified || node.name;
       if (node.kind === "function") button.title = node.qualified;
+      if (marked.has(node.id)) button.title += " · 已隐藏";
       if (block) {
         const type = node.kind === "folder" ? "文件夹" : "文件";
         const detail = `${block.external ? "外部" : ""}${type} · ${block.members.length} 个节点`;
         button.append(element("strong", "", node.name), element("small", "", detail));
       } else {
-        button.append(kindIcon(node.kind), element("strong", "", node.name), element("small", "", subtitle(node)));
+        button.append(kindIcon(node.kind, node.language), element("strong", "", node.name), element("small", "", subtitle(node)));
       }
       button.addEventListener("click", () => this.onSelect(node.id));
       world.append(button);
@@ -486,7 +695,7 @@ export class Canvas {
       else this.paint();
     } else if (needsInitialFrame) this.frame(selected);
     else if (keepCamera) {
-      if (added.placements.size) this.fitted = false;
+      if (added.placements.size || related.changed) this.fitted = false;
       this.paint();
     }
     else if (this.fitted) this.fit();
@@ -497,9 +706,11 @@ export class Canvas {
   select(id, anchor = id) {
     const related = new Set(this.blocks.get(id)?.members);
     const selected = new Set([id, ...related]);
-    for (const block of this.blocks.values()) block.surface.classList.toggle("selected", block.id === id);
+    const owner = this.owners?.get(id);
+    if (owner) related.add(owner);
+    for (const block of this.blocks.values()) block.surface.classList.toggle("selected", block.id === id || block.id === owner);
     for (const { source, target, kind, path, anchors } of this.lines || []) {
-      const active = selected.has(source) || selected.has(target) || anchors?.includes(anchor);
+      const active = selected.has(source) || selected.has(target) || (anchors?.includes(anchor) ?? false);
       if (active) {
         related.add(source);
         related.add(target);
@@ -509,6 +720,7 @@ export class Canvas {
       const targetLayer = active ? this.wireActive : this.wireBase;
       if (path.parentNode !== targetLayer) targetLayer.append(path);
       const marker = kind === "dynamic" ? (id && !active ? "dynamic-muted" : kind)
+        : ["read", "write", "reference", "request", "request-candidate", "framework"].includes(kind) ? (id && !active ? "muted" : kind)
         : active ? "active" : id ? "muted" : kind;
       path.setAttribute("marker-end", `url(#arrow-${marker})`);
     }
@@ -534,7 +746,7 @@ export class Canvas {
   }
 
   updateWires() {
-    const points = [...this.positions.values()];
+    const points = [...this.displayed].map((id) => this.positions.get(id));
     let left = Math.min(...points.map(({ x }) => x));
     let top = Math.min(...points.map(({ y }) => y));
     let right = Math.max(...points.map(({ x }) => x)) + CARD_WIDTH;
@@ -546,6 +758,8 @@ export class Canvas {
       right = Math.max(right, header.x - BLOCK_PADDING + block.width);
       bottom = Math.max(bottom, header.y - BLOCK_PADDING + block.height);
     }
+    this.minimap?.setGraph({ bounds: { left, right, top, bottom }, positions: this.positions,
+      blocks: this.blocks, nodes: this.displayNodes });
     const boxes = points.map((node) => ({
       node, left: node.x - 7, right: node.x + CARD_WIDTH + 7,
       top: node.y - 7, bottom: node.y + CARD_HEIGHT + 7,
@@ -575,6 +789,11 @@ export class Canvas {
     this.viewport.style.backgroundPosition = `${x % grid}px ${y % grid}px`;
     const label = `${Math.round(scale * 100)}%`;
     if (this.zoomLevel.textContent !== label) this.zoomLevel.textContent = label;
+    this.updateMinimapCamera();
+  }
+
+  updateMinimapCamera() {
+    this.minimap?.setCamera(this.camera, this.viewport.clientWidth, this.viewport.clientHeight);
   }
 
   fitScale() {
@@ -684,13 +903,14 @@ export class Canvas {
     const drag = this.drag;
     const dx = event.clientX - drag.x;
     const dy = event.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
     if (!drag.card) {
+      drag.moved = true;
       this.pan(dx, dy);
       drag.x = event.clientX;
       drag.y = event.clientY;
       return;
     }
-    if (!drag.moved && Math.hypot(dx, dy) < 5) return;
     if (!drag.moved) {
       drag.card.classList.add("dragging");
       drag.moved = true;
