@@ -335,8 +335,8 @@ def register_script_schemas(result, files, documents):
             continue
 
 
-def scan(root, python):
-    paths, warnings = discover(root, EXTENSIONS, limit=MAX_FILES, language="SQL/Cypher")
+def scan(root, python, *, paths=None):
+    paths, warnings = discover(root, EXTENSIONS, limit=MAX_FILES, language="SQL/Cypher") if paths is None else (paths, [])
     result = DatabaseIndex(warnings=warnings)
     files = {}
     documents = {}

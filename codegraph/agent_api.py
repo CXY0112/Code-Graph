@@ -181,7 +181,8 @@ class AgentQuery:
         if "path" in node:
             line = node["line"]
             if not relocated:
-                line = self.number("line", line, max(1, len(self.index.sources[node["path"]])))
+                lines = self.index.source_lines(node["path"])
+                line = self.number("line", line, max(1, len(lines or ())))
         return {"node": node, "reference": self.reference(node, line), "line": line, "relocated": relocated}
 
     def respond(self, route):
@@ -215,8 +216,11 @@ class AgentQuery:
             elif route == "source":
                 if "path" not in node:
                     raise QueryError(404, "这个节点没有源码位置")
-                line = self.number("line", node["line"], max(1, len(self.index.sources[node["path"]])))
-                result = {"reference": self.reference(node, line), "source": self.index.preview(node["id"], line)}
+                lines = self.index.source_lines(node["path"])
+                if lines is None:
+                    raise QueryError(404, "无法读取当前文件源码")
+                line = self.number("line", node["line"], max(1, len(lines)))
+                result = {"reference": self.reference(node, line), "source": self.index.preview(node["id"], line, lines=lines)}
             elif route == "relations":
                 result = self.relations(node)
             else:
@@ -228,4 +232,5 @@ class AgentQuery:
                                            len(candidates) > limit)
         else:
             raise QueryError(404, "找不到分析接口")
-        return {"apiVersion": 1, "project": identity, **result}
+        coverage = {"scope": self.index.graph["scope"]} if "scope" in self.index.graph else {}
+        return {"apiVersion": 1, "project": identity, **coverage, **result}

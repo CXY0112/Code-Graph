@@ -5,15 +5,18 @@ from .analysis import ProjectIndex
 from .indexer import aggregate_groups, discover, index_project
 
 
-def index_workspace(root, *, frontend_scope=None):
+def index_workspace(root, *, frontend_scope=None, selected=None):
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("请选择项目目录")
-    paths, warnings = discover(root, cpp.EXTENSIONS, limit=cpp.MAX_FILES, language="C++")
-    web = frontend.scan(root, frontend_scope)
+    if selected is None:
+        paths, warnings = discover(root, cpp.EXTENSIONS, limit=cpp.MAX_FILES, language="C++")
+    else:
+        paths, warnings = selected["cpp"], []
+    web = frontend.scan(root, frontend_scope, paths=None if selected is None else selected["web"])
     native = cpp.scan(root, paths, warnings) if paths else cpp.CppIndex()
-    python = index_project(root, bindings=native.bindings)
-    queries = database.scan(root, python)
+    python = index_project(root, bindings=native.bindings, paths=None if selected is None else selected["python"])
+    queries = database.scan(root, python, paths=None if selected is None else selected["database"])
     if not paths and not web.nodes and not queries.nodes and not queries.analyzers and not queries.warnings:
         return python
     base = python.graph

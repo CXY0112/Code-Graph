@@ -59,6 +59,17 @@ def is_link(path: Path):
     return path.is_symlink() or path.is_junction()
 
 
+def source_paths(root: Path, suffixes, onerror=None):
+    for directory, folders, files in os.walk(root, onerror=onerror):
+        base = Path(directory)
+        folders[:] = sorted(name for name in folders if not name.startswith(".")
+                            and name not in IGNORED_DIRS and not is_link(base / name))
+        for name in sorted(files):
+            path = base / name
+            if path.suffix.lower() in suffixes and not name.startswith(".") and not is_link(path):
+                yield path
+
+
 def discover(root: Path, suffixes=frozenset({".py"}), *, limit=MAX_FILES, language="Python"):
     paths = []
     warnings = []
@@ -68,31 +79,24 @@ def discover(root: Path, suffixes=frozenset({".py"}), *, limit=MAX_FILES, langua
         path = Path(error.filename).relative_to(root).as_posix()
         warnings.append(f"{path}：目录无法读取")
 
-    for directory, folders, files in os.walk(root, onerror=unreadable):
-        base = Path(directory)
-        folders[:] = sorted(name for name in folders if not name.startswith(".")
-                            and name not in IGNORED_DIRS and not is_link(base / name))
-        for name in sorted(files):
-            path = base / name
-            if path.suffix.lower() not in suffixes or name.startswith(".") or is_link(path):
-                continue
-            if len(paths) == limit:
-                warnings.append(f"已达到 {limit} 个 {language} 文件的扫描上限")
-                return paths, warnings
-            relative = path.relative_to(root).as_posix()
-            try:
-                size = path.stat().st_size
-            except OSError:
-                warnings.append(f"{relative}：文件无法读取")
-                continue
-            if size > MAX_FILE_BYTES:
-                warnings.append(f"{relative}：文件超过 {MAX_FILE_BYTES // 1000} KB")
-                continue
-            if used_bytes + size > MAX_PROJECT_BYTES:
-                warnings.append(f"{relative}：已达到项目源码读取上限")
-                return paths, warnings
-            paths.append(relative)
-            used_bytes += size
+    for path in source_paths(root, suffixes, unreadable):
+        if len(paths) == limit:
+            warnings.append(f"已达到 {limit} 个 {language} 文件的扫描上限")
+            break
+        relative = path.relative_to(root).as_posix()
+        try:
+            size = path.stat().st_size
+        except OSError:
+            warnings.append(f"{relative}：文件无法读取")
+            continue
+        if size > MAX_FILE_BYTES:
+            warnings.append(f"{relative}：文件超过 {MAX_FILE_BYTES // 1000} KB")
+            continue
+        if used_bytes + size > MAX_PROJECT_BYTES:
+            warnings.append(f"{relative}：已达到项目源码读取上限")
+            break
+        paths.append(relative)
+        used_bytes += size
     return paths, warnings
 
 
@@ -556,11 +560,11 @@ def run_pycg(projects, nodes, calls, fallback, warnings):
     return resolved, related, all_candidates, active
 
 
-def index_project(root: Path, *, use_pycg: bool = True, bindings=None) -> ProjectIndex:
+def index_project(root: Path, *, use_pycg: bool = True, bindings=None, paths=None) -> ProjectIndex:
     root = root.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("请选择 Python 项目目录")
-    paths, warnings = discover(root)
+    paths, warnings = discover(root) if paths is None else (paths, [])
     sources = load_sources(root, paths)
     nodes = {}
     groups = {}

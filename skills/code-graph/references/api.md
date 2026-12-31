@@ -14,6 +14,8 @@
 | `precision` | 必须提供 `id`、`project` 和 `revision`，返回某节点的 JARVIS 精查进度、入口清单和预算。 |
 | `resolve` | 传入引用中的 `project`、`revision`、`id`、`kind`、`qualified` 及已有的 `path`、`line`。刷新后按文件、类型和限定名定位唯一的当前定义，并返回新引用。 |
 
+按需工作台的响应带有 `scope`。`catalogFiles` 是全仓目录覆盖，`indexedFiles` 是当前分析快照中的文件数。需要分析另一个范围时，向 `/api/v1/analyze` 发送同源 JSON `POST`，传入 `project`、`scope.generation` 对应的 `generation`、目标目录或节点 `id`，以及可选的 `depth`（1–5，默认 2）。响应为更新后的图谱。后续查询关系使用它的 `project.revision`。刷新蓝图会生成新的 `generation`。未纳入当前范围的文件仍可用 `search` 和 `source` 查找路径与源码。
+
 `dependencies` 沿图谱箭头向上游查，`dependents` 向下游查。调用和导入从被使用者指向使用者。数据边按「写入方 → 数据 → 读取方」返回，数据节点提供 `subtype`、`namespace` 和定位信息。`evidence.node` 是实际证据所在的节点，可用它和 `evidence.start` 调用 `source`，或打开 `evidence.open` 在画布核对。证据可带起止列，按从 0 开始的 UTF-8 字节偏移记录。`status` 为 `resolved` 或 `candidate`，`analyzer` 记录关系来源，`truncated` 表示查询达到了返回上限。
 
 通过同源 `POST /api/v1/precision` 启动精查，JSON 提供 `id`、`project` 和 `revision`，请求头 `Origin` 使用当前工作台地址。精查支持文件、函数和数据节点。用 GET 查询状态，结束后从 `candidates` 或 `dispatch` 获取结果。`refinement` 记录 JARVIS 来源、入口和定位依据。JARVIS 输出是调用者与目标配对，调用点来自可唯一核对的源码证据。精查结果属于候选。

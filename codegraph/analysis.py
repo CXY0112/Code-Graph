@@ -22,9 +22,10 @@ class ProjectIndex:
     def __init__(self, graph: dict, sources: dict[str, list[str]], *, language: str,
                  analyzer: str, analyzer_version: str | None = None,
                  method_candidates: Callable[[str, str], list[dict]] | None = None,
-                 analyzers: list[dict] | None = None, candidate_calls=None, python_sources=None):
+                 analyzers: list[dict] | None = None, candidate_calls=None, python_sources=None, source_loader=None):
         self.graph = graph
         self.sources = sources
+        self.source_loader = source_loader
         self.method_candidates = method_candidates
         self.candidate_calls = candidate_calls
         self.python_sources = python_sources or {}
@@ -123,14 +124,22 @@ class ProjectIndex:
                          {key: site for key, site in self._refinements.items()
                           if node_id in (site["source"], site["target"])}).values())
 
-    def preview(self, node_id: str, start: int | None = None):
+    def source_lines(self, path):
+        if path in self.sources:
+            return self.sources[path]
+        return self.source_loader(path) if self.source_loader else None
+
+    def preview(self, node_id: str, start: int | None = None, *, lines=None):
         node = self.nodes.get(node_id)
         if not node or "path" not in node:
             return None
-        lines = self.sources[node["path"]]
+        if lines is None:
+            lines = self.source_lines(node["path"])
+        if lines is None:
+            return None
         start = max(1, min(start or node["line"], max(1, len(lines))))
         end = min(start + 79, len(lines))
-        if start == node["line"]:
+        if start == node["line"] and node.get("analysisState") != "catalog":
             end = min(end, node["end"])
         return {"path": node["path"], "start": start, "end": end, "total": len(lines),
                 "lines": lines[start - 1:end]}

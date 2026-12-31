@@ -59,15 +59,17 @@ def configs_for(root, documents):
     return configs
 
 
-def scan(root, scope=None):
+def scan(root, scope=None, *, paths=None):
     target = (root / scope).resolve(strict=True) if scope else root
     if not target.is_dir() or not target.is_relative_to(root):
         raise ValueError("前端扫描目录必须位于项目内")
-    relative = target.relative_to(root)
-    paths, warnings = discover(target, EXTENSIONS, limit=MAX_FILES, language="JS/TS")
-    if scope:
-        warnings = [f"{relative.as_posix()}：{warning}" for warning in warnings]
-    paths = [(relative / path).as_posix() for path in paths]
+    warnings = []
+    if paths is None:
+        relative = target.relative_to(root)
+        paths, warnings = discover(target, EXTENSIONS, limit=MAX_FILES, language="JS/TS")
+        if scope:
+            warnings = [f"{relative.as_posix()}：{warning}" for warning in warnings]
+        paths = [(relative / path).as_posix() for path in paths]
     index = FrontendIndex(warnings=warnings)
     documents = {}
     for path in paths:

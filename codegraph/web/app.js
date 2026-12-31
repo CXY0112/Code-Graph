@@ -16,6 +16,9 @@ const canvas = new Canvas($("viewport"), $("stage"), {
 let sourceToken = 0;
 let noticeTimer = 0;
 let openDialogVersion = 0;
+let pendingScope = null;
+let scopeTask = null;
+let scopeBusy = null;
 
 function plural(count, suffix) { return `${count} ${suffix}`; }
 
@@ -35,14 +38,19 @@ function allowed(item) {
   return state.dynamic || !item.dynamic;
 }
 
-function ingest(graph, keepSelection = false) {
-  const previous = keepSelection ? state.nodes.get(state.selected) : null;
+function ingest(graph, keepSelection = false, scopeUpdate = false) {
+  const previous = keepSelection && !scopeUpdate ? state.nodes.get(state.selected) : null;
   state.graph = graph;
   state.candidates = null;
   state.candidateRequest = null;
   state.refinements = new Map();
-  state.hiddenMarks.clear();
-  $("show-hidden").checked = false;
+  if (!scopeUpdate) {
+    pendingScope = null;
+    state.hiddenMarks.clear();
+    $("show-hidden").checked = false;
+    state.history = [];
+    canvas.layouts.clear();
+  }
   $("precision-notice").hidden = true;
   state.index = hierarchy(graph);
   state.nodes = state.index.nodes;
@@ -55,8 +63,6 @@ function ingest(graph, keepSelection = false) {
   state.framework = new Map();
   state.dataRelations = new Map();
   state.columnRelations = new Map();
-  state.history = [];
-  canvas.layouts.clear();
   for (const edge of graph.calls) {
     appendTo(state.outgoing, edge.source, edge);
     appendTo(state.incoming, edge.target, edge);
@@ -83,7 +89,7 @@ function ingest(graph, keepSelection = false) {
   }
   const labels = { python: "Python", cpp: "C++", javascript: "JS", typescript: "TS", sql: "SQL", cypher: "Cypher" };
   const languages = [...new Set(graph.analyzers.map((item) => labels[item.language] || item.language))];
-  $("sidebar-status").textContent = `本地 ${languages.join(" / ")} 分析`;
+  $("sidebar-status").textContent = graph.scope && !graph.scope.indexedFiles ? "已建立源码目录" : `本地 ${languages.join(" / ")} 分析`;
   $("show-references").closest("label").hidden = !graph.references?.length;
   $("show-requests").closest("label").hidden = !graph.requests?.length;
   $("show-framework").closest("label").hidden = !graph.framework?.length;
@@ -96,15 +102,17 @@ function ingest(graph, keepSelection = false) {
     state.expanded.clear();
     $("search").value = "";
   }
-  if (!keepSelection || !state.nodes.has(state.view.anchor)) {
+  if (state.view.anchor && !state.nodes.has(state.view.anchor) && state.nodes.has(state.view.file)) {
+    state.view = { mode: "file", anchor: state.view.file, file: state.view.file };
+  } else if (!keepSelection || (state.view.anchor && !state.nodes.has(state.view.anchor))) {
     state.view = { mode: "overview", anchor: "" };
-  } else {
+  } else if (!scopeUpdate) {
     state.view = { mode: state.view.mode, anchor: state.view.anchor };
   }
   if (previous?.path) {
     const matches = graph.nodes.filter((node) => node.path === previous.path
       && node.kind === previous.kind && node.qualified === previous.qualified);
-    state.selected = matches.length === 1 ? matches[0].id : "";
+    state.selected = matches.length === 1 ? matches[0].id : state.nodes.has(previous.id) ? previous.id : "";
     let parent = state.nodes.get(state.selected)?.parent;
     while (parent) {
       state.expanded.add(parent);
@@ -121,8 +129,75 @@ function ingest(graph, keepSelection = false) {
   $("project-name").title = graph.path;
   document.title = `${graph.name} · Code Graph`;
   $("workspace").setAttribute("aria-busy", "false");
-  render(true);
+  render(!scopeUpdate);
+  updateScopeStatus();
   if (state.dynamic) loadCandidates();
+}
+
+function updateScopeStatus() {
+  const scope = state.graph?.scope;
+  const status = $("scope-status");
+  status.hidden = !scope;
+  if (!scope) return;
+  if (scopeBusy?.generation === scope.generation) {
+    status.textContent = "正在分析当前范围…";
+  } else if (scope.anchor && scope.anchor === viewScopeAnchor()) {
+    const details = `当前范围 ${scope.scopeIndexed}/${scope.scopeFiles} 个文件`;
+    if (scope.scopeSkipped) status.textContent = `${details} · ${scope.scopeSkipped} 个文件未纳入分析`;
+    else if (scope.scopeIndexed < scope.scopeFiles) status.textContent = `${details} · 展开子目录可继续分析`;
+    else status.textContent = details;
+  } else {
+    status.textContent = scope.indexedFiles ? `目录 ${scope.catalogFiles} 个文件 · 当前已分析 ${scope.indexedFiles} 个`
+      : `目录 ${scope.catalogFiles} 个文件 · 展开后开始分析`;
+  }
+}
+
+function viewScopeAnchor() {
+  const { mode, anchor, file } = state.view;
+  if (!anchor || mode === "overview" || anchor === ROOT) return "";
+  return mode === "directory" ? anchor : state.nodes.get(anchor)?.file || file || "";
+}
+
+function requestScope(id = viewScopeAnchor()) {
+  const graph = state.graph;
+  if (!id || !graph?.scope) {
+    pendingScope = null;
+    updateScopeStatus();
+    return Promise.resolve();
+  }
+  const depth = state.view.mode === "trace" ? Number($("depth").value) : 2;
+  if (!scopeTask && graph.scope.anchor === id && graph.scope.depth === depth) {
+    updateScopeStatus();
+    return Promise.resolve();
+  }
+  pendingScope = { id, depth, project: graph.project.id, generation: graph.scope.generation };
+  scopeTask ||= analyzePendingScopes();
+  return scopeTask;
+}
+
+async function analyzePendingScopes() {
+  while (pendingScope) {
+    const request = pendingScope;
+    pendingScope = null;
+    scopeBusy = request;
+    updateScopeStatus();
+    try {
+      const graph = await fetchJson("/api/v1/analyze", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
+      });
+      if (!pendingScope && state.graph?.scope?.generation === request.generation) {
+        scopeBusy = null;
+        ingest(graph, true, true);
+        const focused = state.nodes.get(state.view.focus?.id);
+        if (state.dynamic && focused) refineFocus(focused);
+      }
+    } catch (error) {
+      if (!pendingScope && state.graph?.scope?.generation === request.generation) notify(error.message);
+    }
+  }
+  scopeBusy = null;
+  scopeTask = null;
+  updateScopeStatus();
 }
 
 function selectNode(id) {
@@ -151,9 +226,10 @@ function navigate(mode, anchor = "") {
   if (!state.graph) return;
   if (state.view.mode === mode && state.view.anchor === anchor) return;
   state.history.push({ view: state.view, selected: state.selected, camera: canvas.snapshot() });
-  state.view = { mode, anchor };
+  state.view = { mode, anchor, file: state.nodes.get(anchor)?.file };
   if (anchor) state.expanded.add(anchor);
   render(true);
+  requestScope();
   return state.view;
 }
 
@@ -161,10 +237,14 @@ function goUp() {
   const previous = state.history.pop();
   if (!previous) return;
   state.view = previous.view;
+  if (!state.nodes.has(state.view.anchor) && state.nodes.has(state.view.file)) {
+    state.view = { mode: "file", anchor: state.view.file, file: state.view.file };
+  }
   state.selected = previous.selected;
   state.tab = "detail";
   state.sourceStart = null;
   render(true, previous.camera);
+  requestScope();
 }
 
 function treeRow(node, depth, searchResult = false) {
@@ -419,14 +499,16 @@ function toggleFocus() {
     return;
   }
   if (!node) return;
-  if (!state.chartNodes.has(node.id)) {
+  if (state.graph.scope && state.view.mode === "overview" && node.kind === "folder") {
+    openStructure(node);
+  } else if (!state.chartNodes.has(node.id)) {
     if (node.kind === "folder" && state.view.anchor !== node.id) openStructure(node);
     else if (node.file && state.view.anchor !== node.file) openStructure(node);
   }
   state.view.focus = { id: node.id, camera: state.view.focus?.camera || canvas.snapshot() };
   renderCanvas(false, undefined, true);
   renderInspector();
-  if (state.dynamic) refineFocus(node);
+  if (state.dynamic && !scopeBusy) refineFocus(node);
 }
 
 function toggleHiddenSelection() {
@@ -526,7 +608,9 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
   empty.hidden = Boolean(shown.length);
   if (!shown.length) {
     const allHidden = chart.nodes.length && !eligible.nodes.length;
-    const heading = allHidden ? "当前视图的内容已隐藏" : isFile ? "当前文件没有已索引的定义" : "没有可展示的源码文件";
+    const waiting = isFile && anchor?.analysisState === "catalog";
+    const heading = allHidden ? "当前视图的内容已隐藏" : waiting ? "当前文件尚无分析结果"
+      : isFile ? "当前文件没有已索引的定义" : "没有可展示的源码文件";
     const hint = allHidden ? "勾选「隐藏」可查看。" : isFile ? "可以在右侧查看文件源码，或返回上一层。"
       : "打开包含 Python、C++、JavaScript 或 TypeScript 源码的项目目录。";
     empty.replaceChildren(element("strong", "", heading), element("p", "", hint));
@@ -694,6 +778,11 @@ function codeDetails(container, node) {
   container.append(selectionHeading(node));
   if (node.subtype === "sql-column") container.append(element("p", "position", node.qualified));
   container.append(element("p", "position", `${node.path}:${node.line}`));
+  if (node.kind === "file" && node.analysisState === "catalog") {
+    container.append(element("p", "", "已收录文件路径，展开文件视图后分析定义与关系。"));
+    if (state.view.anchor !== node.id) container.append(action("打开文件视图", () => openStructure(node)));
+    return;
+  }
   if (node.signature) container.append(element("code", "signature", node.signature));
   if (node.dialect) {
     const dialects = { sqlite: "SQLite", mysql: "MySQL", cypher: "Neo4j / Cypher", generic: "通用 SQL" };
@@ -899,10 +988,18 @@ async function copyReference() {
 }
 
 async function openReference() {
-  const graph = state.graph;
+  let graph = state.graph;
   const hash = location.hash;
   if (!graph || !hash.startsWith("#node?")) return;
   try {
+    const params = new URLSearchParams(hash.slice(6));
+    const file = `f:${params.get("path")}`;
+    if (graph.scope && params.get("project") === graph.project.id && !state.nodes.has(params.get("id")) && state.nodes.has(file)) {
+      const generation = graph.scope.generation;
+      await requestScope(file);
+      if (state.graph?.scope?.generation !== generation || location.hash !== hash) return;
+      graph = state.graph;
+    }
     const { project, node, line, relocated } = await fetchJson(`/api/v1/resolve?${hash.slice(6)}`);
     if (state.graph !== graph || location.hash !== hash) return;
     if (graph.project.revision !== project.revision) {
@@ -914,7 +1011,7 @@ async function openReference() {
     if (node.dynamic && !state.dynamic) setAnalysisMode(true);
     selectNode(node.id);
     if (!state.visible.has(node.id) && node.id !== ROOT) {
-      if (node.kind === "function") navigate("file", node.file);
+      if (node.kind !== "folder" && node.kind !== "class") navigate("file", node.file);
       else if (node.kind === "class") navigate("trace", node.id);
       else if (node.parent === ROOT) navigate("overview");
       else navigate("directory", node.parent);
@@ -978,6 +1075,7 @@ async function load(data, keepSelection = false) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
     });
     ingest(graph, keepSelection);
+    if (keepSelection) requestScope();
     $("open-dialog").close();
     notify(keepSelection ? "蓝图已刷新" : `已打开 ${graph.name}`);
   } catch (error) {
@@ -1094,6 +1192,7 @@ $("overview").addEventListener("click", () => {
   state.history = [];
   state.view = root?.view || { mode: "overview", anchor: "" };
   render(true, root?.camera);
+  requestScope();
 });
 $("trace").addEventListener("click", () => navigate("trace", state.selected));
 $("view-expand").addEventListener("click", () => expandSelection());
@@ -1126,7 +1225,11 @@ $("analysis-mode").addEventListener("click", () => {
   if (state.graph) setAnalysisMode(!state.dynamic);
 });
 for (const id of ["show-calls", "show-imports", "show-data", "show-columns", "depth", "show-references", "show-requests", "show-framework"]) {
-  $(id).addEventListener("change", () => { if (state.graph) renderCanvas(false); });
+  $(id).addEventListener("change", () => {
+    if (!state.graph) return;
+    renderCanvas(false);
+    if (id === "depth") requestScope();
+  });
 }
 $("show-hidden").addEventListener("change", () => { if (state.graph) renderCanvas(false, undefined, true); });
 $("detail-tab").addEventListener("click", () => { if (state.graph) { state.tab = "detail"; renderInspector(); } });

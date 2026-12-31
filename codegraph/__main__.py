@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 from .agent_api import PREFIX, AgentQuery, QueryError
 from .analysis import Analyzer
 from .precision import Precision
+from .scoped_workspace import ScopedWorkspace
 from .workspace import index_workspace
 
 
@@ -31,14 +32,21 @@ ASSETS = {
 class Workbench(ThreadingHTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, port, root, analyzer: Analyzer = index_workspace):
+    def __init__(self, port, root, analyzer: Analyzer = index_workspace, *, scope_factory=None):
         super().__init__(("127.0.0.1", port), Handler)
         self.address = f"127.0.0.1:{self.server_port}"
         self.analyzer = analyzer
-        self.project = analyzer(root)
+        self.scope_factory = scope_factory
+        self.workspace, self.project = self.open_project(root)
         self.lock = threading.Lock()
         self.directory_dialog = threading.Lock()
         self.precision = Precision()
+
+    def open_project(self, root):
+        if self.scope_factory is None:
+            return None, self.analyzer(root)
+        workspace = self.scope_factory(root)
+        return workspace, workspace.catalog
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -123,7 +131,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return
-        if self.path not in {"/api/project", "/api/pick-directory", PREFIX + "precision"}:
+        if self.path not in {"/api/project", "/api/pick-directory", PREFIX + "precision", PREFIX + "analyze"}:
             self.json(404, {"error": "页面不存在"})
             return
         if self.headers.get("Origin") != f"http://{self.server.address}":
@@ -142,6 +150,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == PREFIX + "precision":
             self.refine(data, start=True)
             return
+        if self.path == PREFIX + "analyze":
+            self.analyze_scope(data)
+            return
         if self.path == "/api/pick-directory":
             self.pick_directory(data.get("path", ""))
             return
@@ -149,10 +160,44 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock:
                 current = self.server.project.graph["path"]
                 root = DEMO if data.get("demo") is True else Path(data.get("path") or current).expanduser()
-                project = self.server.analyzer(root)
-                self.server.project = project
+                self.server.workspace, self.server.project = self.server.open_project(root)
+                project = self.server.project
         except (OSError, RuntimeError, ValueError):
             self.json(400, {"error": "目录不存在或无法读取，请检查项目路径"})
+            return
+        self.json(200, project.graph)
+
+    def analyze_scope(self, params):
+        node_id, depth = params.get("id"), params.get("depth", 2)
+        if not isinstance(node_id, str) or type(depth) is not int or not 1 <= depth <= 5:
+            self.json(400, {"error": "请指定要分析的节点，深度应为 1 到 5"})
+            return
+        with self.server.lock:
+            workspace, index = self.server.workspace, self.server.project
+        if workspace is None:
+            self.json(400, {"error": "当前工作台已使用全量分析"})
+            return
+        if params.get("project") != index.identity["id"] or params.get("generation") != workspace.generation:
+            self.json(409, {"error": "项目目录已更新，请重新打开当前视图"})
+            return
+        node = index.nodes.get(node_id)
+        if node is None or node_id == "d:":
+            self.json(404, {"error": "请选择要分析的文件、子目录或代码节点"})
+            return
+        anchor = node_id if node["kind"] == "folder" else node["file"]
+        try:
+            with workspace.lock:
+                if self.server.workspace is not workspace:
+                    self.json(409, {"error": "项目目录已更新，请重新打开当前视图"})
+                    return
+                project = workspace.analyze(anchor, depth)
+                with self.server.lock:
+                    if self.server.workspace is not workspace:
+                        self.json(409, {"error": "项目目录已更新，请重新打开当前视图"})
+                        return
+                    self.server.project = project
+        except (OSError, RuntimeError, ValueError):
+            self.json(400, {"error": "当前范围无法分析，请检查文件是否已移动或不可读"})
             return
         self.json(200, project.graph)
 
@@ -206,10 +251,10 @@ def main():
     try:
         project = args.project.expanduser().resolve(strict=True)
 
-        def analyzer(path):
-            return index_workspace(path, frontend_scope=args.frontend_scope if path.resolve() == project else None)
+        def scope_factory(path):
+            return ScopedWorkspace(path, frontend_scope=args.frontend_scope if path.resolve() == project else None)
 
-        server = Workbench(args.port, project, analyzer)
+        server = Workbench(args.port, project, scope_factory=scope_factory)
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         parser.exit(1, f"启动失败：{exc}\n")
     with server:

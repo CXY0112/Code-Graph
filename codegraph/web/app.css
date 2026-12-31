@@ -283,6 +283,7 @@ kbd { font-size: 11px; padding: 1px 4px; border: 1px solid var(--line); border-r
 .metric strong { font: 600 20px var(--mono); }
 .metric small { color: var(--muted); }
 .position { font-family: var(--mono); font-size: 12px; }
+#scope-status { margin-left: 10px; color: var(--muted); }
 .signature { display: block; margin-top: 12px; padding: 9px; background: var(--background); border: 1px solid var(--line); border-radius: var(--radius); font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
 .inspection .button { margin-top: 12px; }
 .note-list { color: var(--muted); margin: 6px 0; padding-left: 21px; overflow-wrap: anywhere; }
