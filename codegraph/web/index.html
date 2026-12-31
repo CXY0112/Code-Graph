@@ -3,31 +3,44 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#141517">
+  <meta name="theme-color" content="#eaeced">
   <title>Code Graph</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/app.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>Code Graph</div>
-    <button type="button" class="button tree-toggle" id="tree-toggle" aria-controls="project-sidebar" aria-expanded="true">收起项目结构</button>
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span class="brand-wordmark">
+        <span class="brand-name">Code Graph</span>
+        <span class="brand-signal" data-wordmark="Code Graph" aria-hidden="true"></span>
+      </span>
+    </div>
     <span class="project-name" id="project-name">正在读取项目</span>
+    <button type="button" class="utility tree-toggle" id="tree-toggle" aria-controls="project-sidebar" aria-expanded="true"
+            aria-label="收起项目结构" title="收起项目结构"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#sidebar-simple"/><use class="icon-pixel" href="/icons.svg#px-sidebar-simple"/></svg></button>
     <div class="top-actions">
-      <button type="button" class="button" id="refresh">刷新蓝图</button>
-      <button type="button" class="button" id="analysis-mode" aria-pressed="false"
-              title="切换静态分析与动态调用候选">静态分析</button>
-      <button type="button" class="button primary" id="open">打开项目</button>
+      <div class="theme-switch" role="group" aria-label="界面主题">
+        <button type="button" data-set-theme="light" aria-label="浅色主题" title="浅色主题" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#sun"/><use class="icon-pixel" href="/icons.svg#px-sun"/></svg></button>
+        <button type="button" data-set-theme="dark" aria-label="深色主题" title="深色主题" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#moon"/><use class="icon-pixel" href="/icons.svg#px-moon"/></svg></button>
+        <span class="theme-pulse" aria-hidden="true"></span>
+      </div>
+      <button type="button" class="utility" id="refresh" aria-label="刷新蓝图" title="刷新蓝图"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#arrow-clockwise"/><use class="icon-pixel" href="/icons.svg#px-arrow-clockwise"/></svg><span class="action-label">刷新蓝图</span></button>
+      <button type="button" class="utility analysis-mode" id="analysis-mode" aria-pressed="false"
+              title="切换静态分析与动态调用候选"><span id="analysis-label">静态分析</span></button>
+      <button type="button" class="button primary" id="open"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#folder-open"/><use class="icon-pixel" href="/icons.svg#px-folder-open"/></svg>打开项目</button>
     </div>
   </header>
   <div class="workspace" aria-busy="true" id="workspace">
     <aside class="sidebar" id="project-sidebar" aria-label="项目结构">
       <div class="sidebar-head">
         <h2>项目结构</h2>
-        <label class="search"><span aria-hidden="true">⌕</span><input id="search" type="search" aria-label="搜索代码或数据" placeholder="搜索代码或数据" autocomplete="off"><kbd>/</kbd></label>
+        <label class="search"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#magnifying-glass"/><use class="icon-pixel" href="/icons.svg#px-magnifying-glass"/></svg><input id="search" type="search" aria-label="搜索代码或数据" placeholder="搜索代码或数据" autocomplete="off"><kbd>/</kbd></label>
       </div>
       <div class="tree" id="tree"></div>
-      <footer class="sidebar-foot"><span class="status-dot"></span><span id="sidebar-status">本地分析</span></footer>
+      <footer class="sidebar-foot" id="sidebar-tagline">先看结构，再读代码</footer>
     </aside>
     <main class="main">
       <header class="graph-toolbar">
@@ -37,15 +50,15 @@
           <button type="button" id="trace" aria-pressed="false" disabled>调用路径</button>
         </div>
         <fieldset class="edge-options" aria-label="显示的边">
-          <label><input id="show-calls" type="checkbox" checked>调用</label>
-          <label><input id="show-imports" type="checkbox" checked>导入</label>
-          <label><input id="show-data" type="checkbox">数据</label>
-          <label hidden><input id="show-columns" type="checkbox">列血缘</label>
-          <label title="勾选后显示已隐藏的节点和边"><input id="show-hidden" type="checkbox"
-            aria-label="显示已隐藏的内容">隐藏</label>
-          <label hidden><input id="show-references" type="checkbox">引用</label>
-          <label hidden><input id="show-requests" type="checkbox" checked>请求</label>
-          <label hidden><input id="show-framework" type="checkbox" checked>框架</label>
+          <label><input id="show-calls" type="checkbox" checked><span>调用</span></label>
+          <label><input id="show-imports" type="checkbox" checked><span>导入</span></label>
+          <label><input id="show-data" type="checkbox"><span>数据</span></label>
+          <label hidden><input id="show-columns" type="checkbox"><span>列血缘</span></label>
+          <label title="显示已隐藏的节点和边"><input id="show-hidden" type="checkbox"
+            aria-label="显示已隐藏的内容"><span>隐藏</span></label>
+          <label hidden><input id="show-references" type="checkbox"><span>引用</span></label>
+          <label hidden><input id="show-requests" type="checkbox" checked><span>请求</span></label>
+          <label hidden><input id="show-framework" type="checkbox" checked><span>框架</span></label>
         </fieldset>
         <div class="depth-control" id="depth-control" hidden>
           <label for="depth">调用深度</label>
@@ -58,7 +71,7 @@
         <div class="canvas-tools" role="group" aria-label="图谱操作">
           <div class="canvas-tool">
             <button type="button" id="view-expand" aria-labelledby="expand-label" aria-describedby="expand-help" disabled>
-              <span class="tool-icon icon-expand" aria-hidden="true"></span>
+              <svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#arrows-out-simple"/><use class="icon-pixel" href="/icons.svg#px-arrows-out-simple"/></svg>
             </button>
             <div class="tool-hint" role="tooltip">
               <strong id="expand-label">展开</strong>
@@ -67,7 +80,7 @@
           </div>
           <div class="canvas-tool">
             <button type="button" id="view-up" aria-labelledby="up-label" aria-describedby="up-help" disabled>
-              <span class="tool-icon icon-up" aria-hidden="true"></span>
+              <svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#arrow-left"/><use class="icon-pixel" href="/icons.svg#px-arrow-left"/></svg>
             </button>
             <div class="tool-hint" role="tooltip">
               <strong id="up-label">上一层</strong>
@@ -76,7 +89,7 @@
           </div>
           <div class="canvas-tool">
             <button type="button" id="view-related" aria-labelledby="related-label" aria-describedby="related-help" disabled>
-              <span class="tool-icon icon-related" aria-hidden="true"></span>
+              <svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#tree-structure"/><use class="icon-pixel" href="/icons.svg#px-tree-structure"/></svg>
             </button>
             <div class="tool-hint" role="tooltip">
               <strong id="related-label">聚焦当前节点</strong>
@@ -85,7 +98,7 @@
           </div>
           <div class="canvas-tool">
             <button type="button" id="view-hide" aria-labelledby="hide-label" aria-describedby="hide-help" disabled>
-              <span class="tool-icon icon-hide" aria-hidden="true"></span>
+              <svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#eye-slash"/><use class="icon-pixel" href="/icons.svg#px-eye-slash"/></svg>
             </button>
             <div class="tool-hint" role="tooltip">
               <strong id="hide-label">隐藏</strong>
@@ -94,27 +107,28 @@
           </div>
         </div>
         <div class="viewport" id="viewport" tabindex="0" aria-label="结构图画布" aria-describedby="canvas-controls">
+          <span class="pixel-dust" aria-hidden="true"></span>
           <div id="stage"></div>
           <div class="canvas-empty" id="canvas-empty" hidden></div>
         </div>
         <div class="canvas-dock" role="group" aria-label="画布辅助视图">
           <div class="legend-control">
-            <button type="button" class="dock-button" aria-describedby="edge-legend">图例</button>
+            <button type="button" class="dock-button" aria-describedby="edge-legend"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#list-bullets"/><use class="icon-pixel" href="/icons.svg#px-list-bullets"/></svg>图例</button>
             <dl class="canvas-popover edge-legend" id="edge-legend" role="tooltip">
-              <div><dt><span class="line-key call" aria-hidden="true"></span>调用</dt><dd>被调用方 → 调用方</dd></div>
-              <div><dt><span class="line-key import" aria-hidden="true"></span>导入</dt><dd>被导入方 → 导入方</dd></div>
-              <div><dt><span class="line-key read" aria-hidden="true"></span>读取</dt><dd>数据 → 读取方</dd></div>
-              <div><dt><span class="line-key write" aria-hidden="true"></span>写入</dt><dd>写入方 → 数据</dd></div>
-              <div><dt><span class="line-key dynamic" aria-hidden="true"></span>调用候选</dt><dd>动态模式中的可能调用</dd></div>
-              <div id="legend-lineage" hidden><dt><span class="line-key lineage" aria-hidden="true"></span>列血缘</dt><dd>来源列指向结果列或目标列</dd></div>
-              <div id="legend-reference" hidden><dt><span class="line-key reference" aria-hidden="true"></span>引用</dt><dd>定义 → 引用方</dd></div>
-              <div id="legend-request" hidden><dt><span class="line-key request" aria-hidden="true"></span>请求</dt><dd>处理方 → 请求方，虚线为候选</dd></div>
-              <div id="legend-framework" hidden><dt><span class="line-key framework" aria-hidden="true"></span>框架</dt><dd>组件、事件或路由的定义 → 使用方</dd></div>
+              <div><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire call" d="M1 4H33"/></svg>调用</dt><dd>被调用方 → 调用方</dd></div>
+              <div><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire import" d="M1 4H33"/></svg>导入</dt><dd>被导入方 → 导入方</dd></div>
+              <div><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire read" d="M1 4H33"/></svg>读取</dt><dd>数据 → 读取方</dd></div>
+              <div><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire write" d="M1 4H33"/></svg>写入</dt><dd>写入方 → 数据</dd></div>
+              <div><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire dynamic" d="M1 4H33"/></svg>调用候选</dt><dd>动态模式中的可能调用</dd></div>
+              <div id="legend-lineage" hidden><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire lineage" d="M1 4H33"/></svg>列血缘</dt><dd>来源列指向结果列或目标列</dd></div>
+              <div id="legend-reference" hidden><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire reference" d="M1 4H33"/></svg>引用</dt><dd>定义 → 引用方</dd></div>
+              <div id="legend-request" hidden><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire request" d="M1 2H33"/><path class="wire request-candidate" d="M1 6H33"/></svg>请求</dt><dd>处理方 → 请求方，虚线为候选</dd></div>
+              <div id="legend-framework" hidden><dt><svg class="line-key" viewBox="0 0 34 8" aria-hidden="true"><path class="wire framework" d="M1 4H33"/></svg>框架</dt><dd>组件、事件或路由的定义 → 使用方</dd></div>
             </dl>
           </div>
           <div id="minimap-control">
             <button type="button" class="dock-button" id="minimap-toggle" aria-pressed="false"
-                    aria-controls="minimap-panel">缩略图</button>
+                    aria-controls="minimap-panel"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#map-trifold"/><use class="icon-pixel" href="/icons.svg#px-map-trifold"/></svg>缩略图</button>
             <button type="button" class="canvas-popover minimap" id="minimap-panel" aria-label="固定缩略图" hidden>
               <span class="minimap-image" aria-hidden="true">
                 <canvas width="440" height="252"></canvas>
@@ -125,9 +139,9 @@
           </div>
         </div>
         <div class="zoom" aria-label="画布缩放">
-          <button type="button" id="zoom-out" aria-label="缩小">−</button>
+          <button type="button" id="zoom-out" aria-label="缩小"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#minus"/><use class="icon-pixel" href="/icons.svg#px-minus"/></svg></button>
           <span id="zoom-level"></span>
-          <button type="button" id="zoom-in" aria-label="放大">+</button>
+          <button type="button" id="zoom-in" aria-label="放大"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#plus"/><use class="icon-pixel" href="/icons.svg#px-plus"/></svg></button>
           <button type="button" id="zoom-fit" aria-label="适应画布">适应</button>
         </div>
       </div>
@@ -141,7 +155,7 @@
       <header class="inspector-head">
         <button type="button" id="detail-tab" aria-pressed="true">详情</button>
         <button type="button" id="source-tab" aria-pressed="false" disabled>源码</button>
-        <button type="button" id="copy-reference" class="copy-reference" title="复制节点引用到 agent 上下文" disabled>复制引用</button>
+        <button type="button" id="copy-reference" class="copy-reference" title="复制节点引用到 agent 上下文" disabled><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#copy-simple"/><use class="icon-pixel" href="/icons.svg#px-copy-simple"/></svg>复制引用</button>
       </header>
       <div id="inspection" class="inspection"></div>
     </aside>

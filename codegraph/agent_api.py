@@ -207,9 +207,11 @@ class AgentQuery:
             limit = self.number("limit", 500, 2000)
             offset = self.number("offset", 1, max(1, len(sites))) - 1
             result = {"total": len(sites), "edges": [self.edge("call", site, 1) for site in sites[offset:offset + limit]]}
-        elif route in {"node", "source", "relations", "dispatch"}:
+        elif route in {"node", "source", "relations", "dispatch", "metadata"}:
             node = self.node()
-            if route == "node":
+            if route == "metadata":
+                result = {"modifiedAt": self.index.modified_at(node)}
+            elif route == "node":
                 unknown = self.index.graph["unknown"].get(node["id"], ())
                 children = self.index.children.get(node["id"], ())
                 limit = self.number("limit", 20, 100)

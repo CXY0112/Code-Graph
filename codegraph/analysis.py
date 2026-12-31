@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from os.path import normcase
 from pathlib import Path, PurePosixPath
+from stat import S_ISREG
 from threading import Lock
 from typing import Protocol
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -128,6 +129,27 @@ class ProjectIndex:
         if path in self.sources:
             return self.sources[path]
         return self.source_loader(path) if self.source_loader else None
+
+    def modified_at(self, node):
+        root = Path(self.identity["path"])
+        if node["kind"] == "folder":
+            prefix = "" if node["id"] == ROOT else node["qualified"] + "/"
+            paths = (item["path"] for item in self.graph["nodes"]
+                     if item["kind"] == "file" and item["path"].startswith(prefix))
+        else:
+            paths = (node["path"],) if node.get("path") else ()
+        timestamps = []
+        for path in paths:
+            source = root / path
+            try:
+                resolved = source.resolve(strict=True)
+                if resolved == source and resolved.is_relative_to(root):
+                    info = resolved.stat()
+                    if S_ISREG(info.st_mode):
+                        timestamps.append(info.st_mtime_ns // 1_000_000)
+            except (OSError, RuntimeError):
+                continue
+        return max(timestamps, default=None)
 
     def preview(self, node_id: str, start: int | None = None, *, lines=None):
         node = self.nodes.get(node_id)

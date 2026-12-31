@@ -27,6 +27,9 @@ ASSETS = {
     "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
     "/views.js": ("views.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
+    "/icons.svg": ("icons.svg", "image/svg+xml"),
+    "/pixelify-sans.woff2": ("pixelify-sans.woff2", "font/woff2"),
 }
 
 

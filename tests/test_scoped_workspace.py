@@ -1,6 +1,7 @@
 import json
 import shutil
 import unittest
+from os import utime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -10,6 +11,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from codegraph.__main__ import Workbench
+from codegraph.agent_api import AgentQuery
 from codegraph.frontend import RUNNER
 from codegraph.scoped_workspace import ScopedWorkspace
 
@@ -22,6 +24,28 @@ class ScopedWorkspaceTest(unittest.TestCase):
         file = self.root / name
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(source, encoding="utf-8")
+
+    def test_selection_metadata_uses_live_source_times(self):
+        self.write("app/entry.py", "def run():\n    return 1\n")
+        self.write("app/internal/newer.py", "answer = 42\n")
+        self.write("outside/main.py", "answer = 0\n")
+        origin = "http://127.0.0.1:8765"
+        start = 1_720_000_000
+        for offset, path in enumerate(("app/entry.py", "app/internal/newer.py", "outside/main.py")):
+            utime(self.root / path, (start + offset, start + offset))
+        workspace = ScopedWorkspace(self.root)
+
+        def timestamp(index, node_id):
+            return AgentQuery(index, origin, {"id": [node_id]}).respond("metadata")["modifiedAt"]
+
+        self.assertEqual(timestamp(workspace.catalog, "d:app"), (start + 1) * 1_000)
+        self.assertEqual(timestamp(workspace.catalog, "f:app/entry.py"), start * 1_000)
+        index = workspace.analyze("f:app/entry.py", 2)
+        run = next(node for node in index.nodes.values() if node["name"] == "run")
+        utime(self.root / "app/entry.py", (start + 3, start + 3))
+        self.assertEqual(timestamp(index, run["id"]), (start + 3) * 1_000)
+        (self.root / "app/entry.py").unlink()
+        self.assertIsNone(timestamp(index, run["id"]))
 
     def test_catalog_outlives_a_view_budget_and_preserves_scope_cache(self):
         for number in range(170):

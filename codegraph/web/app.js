@@ -1,4 +1,4 @@
-import { Canvas, COLUMN_DISPLAY, Minimap, element, kindIcon } from "./graph.js";
+import { Canvas, COLUMN_DISPLAY, Minimap, element, kindIcon, uiIcon } from "./graph.js";
 import { ROOT, hierarchy, overview, directory, fileView, connectedChart, hiddenContents, edgeIsVisible, omitHidden,
   dependencies, fileMember, frontendNode } from "./views.js";
 
@@ -10,6 +10,10 @@ const state = {
   tab: "detail", sourceStart: null, dynamic: false, candidates: null,
 };
 const minimap = new Minimap($("minimap-control"), $("minimap-toggle"), $("minimap-panel"));
+document.addEventListener("codegraph:theme", () => {
+  minimap.dirty = true;
+  minimap.schedule();
+});
 const canvas = new Canvas($("viewport"), $("stage"), {
   onSelect: selectNode, onExpand: expandSelection, zoomLevel: $("zoom-level"), minimap,
 });
@@ -89,7 +93,7 @@ function ingest(graph, keepSelection = false, scopeUpdate = false) {
   }
   const labels = { python: "Python", cpp: "C++", rust: "Rust", javascript: "JS", typescript: "TS", sql: "SQL", cypher: "Cypher" };
   const languages = [...new Set(graph.analyzers.map((item) => labels[item.language] || item.language))];
-  $("sidebar-status").textContent = graph.scope && !graph.scope.indexedFiles ? "已建立源码目录" : `本地 ${languages.join(" / ")} 分析`;
+  $("sidebar-tagline").title = graph.scope && !graph.scope.indexedFiles ? "已建立源码目录" : `本地 ${languages.join(" / ")} 分析`;
   $("show-references").closest("label").hidden = !graph.references?.length;
   $("show-requests").closest("label").hidden = !graph.requests?.length;
   $("show-framework").closest("label").hidden = !graph.framework?.length;
@@ -265,11 +269,12 @@ function treeRow(node, depth, searchResult = false) {
   const children = (state.children.get(node.id) || []).filter(allowed);
   const open = state.expanded.has(node.id);
   if (children.length && !searchResult) {
-    const toggle = action(open ? "⌄" : "›", () => {
+    const toggle = action("", () => {
       if (open) state.expanded.delete(node.id);
       else state.expanded.add(node.id);
       renderTree();
     }, "disclosure");
+    toggle.append(uiIcon("caret-right"));
     toggle.setAttribute("aria-expanded", String(open));
     toggle.setAttribute("aria-label", `${open ? "折叠" : "展开"} ${node.name}`);
     toggle.dataset.focus = `toggle:${node.id}`;
@@ -284,7 +289,7 @@ function treeRow(node, depth, searchResult = false) {
   button.dataset.focus = node.id;
   button.title = node.qualified || node.name;
   if (state.selected === node.id) button.setAttribute("aria-current", "true");
-  button.append(kindIcon(node.kind, node.language, node.subtype), element("span", "name", searchResult ? node.qualified : node.name));
+  button.append(kindIcon(node.kind, node.subtype), element("span", "name", searchResult ? node.qualified : node.name));
   if (node.kind === "folder") button.append(element("span", "count", node.fileCount));
   row.append(button);
   return row;
@@ -537,14 +542,9 @@ function renderCanvasSelection() {
   canvas.select(id, state.selected);
   $("trace").disabled = !node || node.kind === "folder";
   $("view-expand").disabled = !expandable;
-  const expandLabels = {
-    folder: ["展开文件夹", "打开子目录图"],
-    file: ["展开文件", "打开文件视图"],
-  };
-  const [label, help] = expandLabels[expandable?.kind] ||
-    ["展开", "选中文件夹或文件后查看内部结构"];
-  $("expand-label").textContent = label;
-  $("expand-help").textContent = help;
+  $("expand-label").textContent = expandable ? `打开 ${expandable.name}` : "展开";
+  $("expand-help").textContent = expandable?.kind === "file" ? "查看文件内的定义与关系"
+    : expandable ? "查看文件夹内的结构与关系" : "选中文件夹或文件后查看内部结构";
   $("view-up").disabled = state.history.length === 0;
   const canExitFocus = Boolean(state.view.focus && (!node || state.view.focus.id === node.id));
   $("view-related").disabled = !canExitFocus && (!node || (!$("show-hidden").checked && state.hiddenContents.has(node.id)));
@@ -724,12 +724,36 @@ function selectionHeading(node) {
   return heading;
 }
 
+function modificationRow(node) {
+  const row = element("p", "selection-meta");
+  const value = element("time", "", "正在读取…");
+  row.append(uiIcon("clock"), element("span", "", "最后修改"), value);
+  row.title = node.kind === "folder" ? "文件夹内最近更新的源码文件" : "所属源码文件的修改时间";
+  const params = new URLSearchParams({ id: node.id, project: state.graph.project.id, revision: state.graph.project.revision });
+  fetchJson(`/api/v1/metadata?${params}`).then(({ modifiedAt }) => {
+    if (modifiedAt === null) {
+      value.textContent = "暂无记录";
+      return;
+    }
+    const date = new Date(modifiedAt);
+    value.dateTime = date.toISOString();
+    value.textContent = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "medium" }).format(date);
+  }).catch(() => { value.textContent = "无法读取"; });
+  return row;
+}
+
+function openStructureAction(container, node) {
+  if (state.view.anchor === node.id) return;
+  const button = action(`打开 ${node.name}`, () => openStructure(node), "structure-action");
+  button.title = `打开 ${node.name}`;
+  button.append(uiIcon("arrow-up-right"));
+  container.append(button);
+}
+
 function folderDetails(container, node) {
   container.append(selectionHeading(node), element("p", "position", node.qualified),
-    element("p", "", plural(node.fileCount, "个源码文件")));
-  if (state.view.anchor !== node.id) {
-    container.append(action("打开子目录图", () => openStructure(node)));
-  }
+    modificationRow(node), element("p", "", plural(node.fileCount, "个源码文件")));
+  openStructureAction(container, node);
   const contents = section(container, "直接包含");
   for (const child of state.children.get(node.id) || []) {
     linkItem(contents, child.name, child.doc || child.path || child.qualified, child.id);
@@ -791,10 +815,10 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
 function codeDetails(container, node) {
   container.append(selectionHeading(node));
   if (node.subtype === "sql-column") container.append(element("p", "position", node.qualified));
-  container.append(element("p", "position", `${node.path}:${node.line}`));
+  container.append(element("p", "position", `${node.path}:${node.line}`), modificationRow(node));
+  if (node.kind === "file") openStructureAction(container, node);
   if (node.kind === "file" && node.analysisState === "catalog") {
     container.append(element("p", "", "已收录文件路径，展开文件视图后分析定义与关系。"));
-    if (state.view.anchor !== node.id) container.append(action("打开文件视图", () => openStructure(node)));
     return;
   }
   if (node.analysisProgress?.state === "partial") {
@@ -1122,7 +1146,8 @@ const treeToggle = $("tree-toggle");
 function showTree(open) {
   $("project-sidebar").hidden = !open;
   $("workspace").classList.toggle("tree-closed", !open);
-  treeToggle.textContent = open ? "收起项目结构" : "展开项目结构";
+  treeToggle.title = open ? "收起项目结构" : "展开项目结构";
+  treeToggle.setAttribute("aria-label", treeToggle.title);
   treeToggle.setAttribute("aria-expanded", String(open));
   if (divider.offsetWidth && inspector.offsetWidth > dividerLimits().max) resizeInspector(inspector.offsetWidth);
   else syncDivider();
@@ -1229,7 +1254,7 @@ $("dismiss-precision").addEventListener("click", () => { $("precision-notice").h
 function setAnalysisMode(dynamic) {
   state.dynamic = dynamic;
   $("analysis-mode").setAttribute("aria-pressed", String(state.dynamic));
-  $("analysis-mode").textContent = state.dynamic ? "动态分析" : "静态分析";
+  $("analysis-label").textContent = state.dynamic ? "动态分析" : "静态分析";
   if (!state.dynamic) {
     $("precision-notice").hidden = true;
     if (state.nodes.get(state.selected)?.dynamic) state.selected = "";
