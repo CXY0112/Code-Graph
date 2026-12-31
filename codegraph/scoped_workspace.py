@@ -14,10 +14,11 @@ from pathlib import PurePosixPath
 from threading import Lock
 from uuid import uuid4
 
-from . import cpp, database, frontend
+from . import cpp, database, frontend, rust
 from .analysis import ProjectIndex
-from .indexer import MAX_FILE_BYTES, MAX_PROJECT_BYTES, source_paths
+from .indexer import MAX_FILE_BYTES, MAX_PROJECT_BYTES, aggregate_groups, source_paths
 from .python_layout import project_layout
+from .rust_project import CargoLayout, RustOptions
 from .workspace import index_workspace
 
 
@@ -25,14 +26,42 @@ ADAPTERS = {
     "python": (frozenset({".py"}), 160),
     "web": (frontend.EXTENSIONS, 120),
     "cpp": (cpp.EXTENSIONS, 32),
+    "rust": (rust.EXTENSIONS, 40),
     "database": (database.EXTENSIONS, 64),
 }
 ADAPTER_BY_SUFFIX = {suffix: kind for kind, (suffixes, _) in ADAPTERS.items() for suffix in suffixes}
 WEB_IMPORT = re.compile(r"(?:\bfrom\s*|\bimport\s*(?:\(\s*)?|\brequire\s*\(\s*)['\"]([^'\"\r\n]+)['\"]")
+NODE_ARTIFACT = re.compile(r"['\"](?:[^'\"\r\n]*[/\\])?([\w.-]+)\.node['\"]", re.IGNORECASE)
 CPP_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
 SERVER_NAMES = {"api", "router", "routers", "routes", "server", "backend", "handlers", "endpoints"}
 WEB_CONTEXT_FILES = ("layout.tsx", "layout.jsx", "layout.ts", "layout.js", "next.config.ts", "next.config.js", "next.config.mjs", "next.config.cjs")
 VIEW_CACHE = 4
+
+
+def combine_batches(previous, current):
+    old, new = previous.graph, current.graph
+    rust = {**old.get("rustAnalysis", {}).get("files", {})}
+    for path, info in new["rustAnalysis"]["files"].items():
+        if info.get("reason") != "neighbor" or path not in rust:
+            rust[path] = info
+    nodes = {node["id"]: node for node in (*old["nodes"], *new["nodes"])}
+    graph = {**old, "nodes": list(nodes.values()), "rustAnalysis": {**new["rustAnalysis"], "files": rust}}
+    for key in ("calls", "imports", "references", "requests", "framework", "dataRelations", "columnRelations", "entries"):
+        graph[key] = list({json.dumps(item, sort_keys=True, ensure_ascii=False): item
+                           for item in (*old.get(key, ()), *new.get(key, ()))}.values())
+    groups = {}
+    for group in (*old.get("groups", ()), *new.get("groups", ())):
+        merged = groups.setdefault(group["id"], {**group, "files": []})
+        merged["files"] = list(dict.fromkeys([*merged["files"], *group["files"]]))
+    graph["groups"] = list(groups.values())
+    graph["groupEdges"] = aggregate_groups(nodes, graph["calls"], graph["imports"])
+    graph["warnings"] = list(dict.fromkeys([*old["warnings"], *new["warnings"]]))
+    graph["unknown"] = {**old["unknown"], **new["unknown"]}
+    analyzers = {(entry["id"], entry["language"]): entry for entry in (*old["analyzers"], *new["analyzers"])}
+    return ProjectIndex(graph, previous.sources | current.sources, analyzer=previous.analyzer["id"],
+                        language=previous.analyzer["language"], analyzers=list(analyzers.values()),
+                        method_candidates=previous.method_candidates, candidate_calls=previous.candidate_calls,
+                        python_sources=previous.python_sources)
 
 
 def language_for(suffix, adapter):
@@ -44,7 +73,7 @@ def language_for(suffix, adapter):
 
 
 class ScopedWorkspace:
-    def __init__(self, root, *, frontend_scope=None):
+    def __init__(self, root, *, frontend_scope=None, rust_options=RustOptions()):
         self.root = root.resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError("请选择项目目录")
@@ -60,9 +89,12 @@ class ScopedWorkspace:
         self.by_name = defaultdict(list)
         self.modules = None
         self.layout = project_layout(self.root)
+        self.rust_layout = CargoLayout(self.root, rust_options)
+        self.native_packages = None
         self.parse_dependencies = lru_cache(maxsize=800)(self.dependencies)
         self.web_paths = lru_cache(maxsize=128)(self.aliases)
         self.cache = OrderedDict()
+        self.batches = {}
         self.warnings = []
         for path in source_paths(self.root, ADAPTER_BY_SUFFIX, self.unreadable):
             name = path.relative_to(self.root).as_posix()
@@ -223,7 +255,7 @@ class ScopedWorkspace:
             return ()
         adapter = ADAPTER_BY_SUFFIX[PurePosixPath(path).suffix.lower()]
         if adapter == "python":
-            return tuple(dict.fromkeys(self.python_dependencies(path, text)))
+            return tuple(dict.fromkeys([*self.python_dependencies(path, text), *self.native_targets(adapter, path, text)]))
         if adapter == "web":
             matches = []
             for target in WEB_IMPORT.findall(text):
@@ -235,7 +267,7 @@ class ScopedWorkspace:
                     if match:
                         matches.append(match)
                         break
-            return tuple(dict.fromkeys(matches))
+            return tuple(dict.fromkeys([*matches, *self.native_targets(adapter, path, text)]))
         if adapter == "cpp":
             targets = []
             for target in CPP_INCLUDE.findall(text):
@@ -246,6 +278,43 @@ class ScopedWorkspace:
                     targets.append(matches[0])
             return tuple(dict.fromkeys(targets))
         return ()
+
+    def native_targets(self, adapter, path, text):
+        if self.native_packages is None:
+            packages = defaultdict(list)
+            for candidate, node in self.files.items():
+                if node["language"] == "rust" and (owner := self.rust_layout.package(self.root / candidate)) is not None:
+                    packages[owner].append(candidate)
+            self.native_packages = [(meta, sorted(paths, key=lambda path: (path != meta["root"], "napi" not in path, path)))
+                                    for owner, paths in packages.items() if (meta := self.rust_layout.native_package(owner))]
+        if not self.native_packages:
+            return
+        if adapter == "python":
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError, RecursionError):
+                return
+            _, _, package = self.module_parts(path)
+            imports = set()
+            for item in ast.walk(tree):
+                if isinstance(item, ast.Import):
+                    imports.update(alias.name for alias in item.names)
+                elif isinstance(item, ast.ImportFrom):
+                    try:
+                        base = resolve_name("." * item.level + (item.module or ""), package) if item.level else item.module
+                    except ImportError:
+                        continue
+                    if base:
+                        imports.add(base)
+                        imports.update(f"{base}.{alias.name}" for alias in item.names)
+        else:
+            imports = set(WEB_IMPORT.findall(text)) | set(NODE_ARTIFACT.findall(text))
+        for meta, paths in self.native_packages:
+            name = meta["pythonName"]
+            if (adapter == "python" and meta["python"] and name
+                    and any(item == name or item.startswith(name + ".") for item in imports)
+                    or adapter == "web" and meta["node"] and imports.intersection(meta["nodeNames"])):
+                yield from paths[:12]
 
     def folder_order(self, directory):
         direct = []
@@ -346,13 +415,27 @@ class ScopedWorkspace:
     def snapshot(self, result, scope=None):
         base = result.graph if result else {"name": self.root.name, "path": str(self.root), "nodes": [], "calls": [],
                                             "imports": [], "entries": [], "groups": [], "unknown": {}, "warnings": []}
-        indexed = {node["id"]: {**node, **({"analysisState": "indexed"} if node["kind"] == "file" else {})}
-                   for node in base["nodes"]}
-        catalog = {item["id"]: dict(item) for item in self.files.values()}
+        rust_files = base.get("rustAnalysis", {}).get("files", {})
+        indexed = {}
+        for node in base["nodes"]:
+            file_state = rust_files.get(node["path"]) if node["kind"] == "file" and node.get("language") == "rust" else None
+            indexed[node["id"]] = {**node, **({"analysisState": "indexed"} if node["kind"] == "file" else {}),
+                                   **({"analysisState": file_state["state"], "analysisProgress": file_state} if file_state else {})}
+        catalog = {item["id"]: {**item, **({"analysisState": rust_files[path]["state"], "analysisProgress": rust_files[path]}
+                                           if path in rust_files else {})} for path, item in self.files.items()}
         catalog.update(indexed)
         coverage = {"generation": self.generation, "catalogFiles": len(self.files), "indexedFiles": 0, "anchor": "", "depth": 0}
         if scope:
             coverage.update(scope)
+            scope_rust = self.rust_area(scope["anchor"])
+            if scope_rust:
+                tracked = [rust_files.get(path, {}) for path in scope_rust]
+                complete = sum(info.get("state") == "indexed" for info in tracked)
+                incomplete = sum(info.get("state") == "partial" for info in tracked)
+                coverage["rust"] = {"files": len(tracked), "indexed": complete, "partial": incomplete,
+                                    "pending": len(tracked) - complete - incomplete,
+                                    "canContinue": rust.executable() is not None and any(self.needs_batch(info) for info in tracked),
+                                    "profile": base.get("rustAnalysis", {}).get("profile", {})}
         graph = {**base, "nodes": list(catalog.values()), "scope": coverage,
                  "warnings": [*self.warnings, *base["warnings"]]}
         analyzers = base.get("analyzers", [{"id": "catalog", "language": "catalog", "capabilities": ["source"]}])
@@ -362,15 +445,60 @@ class ScopedWorkspace:
                             candidate_calls=result.candidate_calls if result else None,
                             python_sources=result.python_sources if result else None)
 
-    def analyze(self, anchor, depth):
+    def rust_area(self, anchor):
+        area = [anchor[2:]] if anchor.startswith("f:") else self.directories[anchor[2:]]
+        return [path for path in area if self.files[path]["language"] == "rust"]
+
+    @staticmethod
+    def needs_batch(info):
+        return not info or info.get("reason") in {"budget", "neighbor"}
+
+    def analyze(self, anchor, depth, *, next_batch=False):
         key = anchor, depth
         if key not in self.cache:
             selected, total, covered, skipped = self.select(anchor, depth)
-            result = index_workspace(self.root, frontend_scope=self.frontend_scope, selected=selected) if any(selected.values()) else None
+            result = index_workspace(self.root, frontend_scope=self.frontend_scope, selected=selected,
+                                     rust_layout=self.rust_layout) if any(selected.values()) else None
             self.cache[key] = self.snapshot(result, {"anchor": anchor, "depth": depth,
                                                     "scopeFiles": total, "scopeIndexed": covered, "scopeSkipped": skipped,
                                                     "indexedFiles": len(result.sources) if result else 0})
+            self.batches[key] = selected, result
             if len(self.cache) > VIEW_CACHE:
-                self.cache.popitem(last=False)
+                removed, _ = self.cache.popitem(last=False)
+                del self.batches[removed]
+        elif next_batch:
+            self.advance(key)
         self.cache.move_to_end(key)
         return self.cache[key]
+
+    def advance(self, key):
+        selected, previous = self.batches[key]
+        anchor, depth = key
+        area = self.rust_area(anchor)
+        found = previous.graph.get("rustAnalysis", {}).get("files", {}) if previous else {}
+        paths, skipped = [], {}
+        size = 0
+        for path in area:
+            if not self.needs_batch(found.get(path)):
+                continue
+            checked = self.checked_file(path)
+            if checked is None:
+                skipped[path] = {"state": "partial", "reason": "unreadable"}
+            elif size + checked[1] <= MAX_PROJECT_BYTES:
+                size += checked[1]
+                paths.append(path)
+            if len(paths) >= ADAPTERS["rust"][1]:
+                break
+        if not paths and not skipped:
+            return
+        current = index_workspace(self.root, frontend_scope=self.frontend_scope, selected={**selected, "rust": paths},
+                                  rust_layout=self.rust_layout, rust_offsets=found)
+        old_profile = previous.graph.get("rustAnalysis", {}).get("profile", {}) if previous else {}
+        current.graph.setdefault("rustAnalysis", {"files": {}, "profile": old_profile})["files"].update(skipped)
+        result = combine_batches(previous, current) if previous else current
+        scope = self.cache[key].graph["scope"]
+        new_files = sum(path not in found or found[path].get("reason") == "neighbor" for path in paths)
+        self.cache[key] = self.snapshot(result, {"anchor": anchor, "depth": depth, "scopeFiles": scope["scopeFiles"],
+                                                "scopeIndexed": min(scope["scopeFiles"], scope["scopeIndexed"] + new_files),
+                                                "scopeSkipped": scope["scopeSkipped"], "indexedFiles": len(result.sources)})
+        self.batches[key] = selected, result

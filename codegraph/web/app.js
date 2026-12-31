@@ -87,7 +87,7 @@ function ingest(graph, keepSelection = false, scopeUpdate = false) {
     appendTo(state.columnRelations, edge.source, edge);
     appendTo(state.columnRelations, edge.target, edge);
   }
-  const labels = { python: "Python", cpp: "C++", javascript: "JS", typescript: "TS", sql: "SQL", cypher: "Cypher" };
+  const labels = { python: "Python", cpp: "C++", rust: "Rust", javascript: "JS", typescript: "TS", sql: "SQL", cypher: "Cypher" };
   const languages = [...new Set(graph.analyzers.map((item) => labels[item.language] || item.language))];
   $("sidebar-status").textContent = graph.scope && !graph.scope.indexedFiles ? "已建立源码目录" : `本地 ${languages.join(" / ")} 分析`;
   $("show-references").closest("label").hidden = !graph.references?.length;
@@ -137,13 +137,21 @@ function ingest(graph, keepSelection = false, scopeUpdate = false) {
 function updateScopeStatus() {
   const scope = state.graph?.scope;
   const status = $("scope-status");
+  const more = $("scope-more");
   status.hidden = !scope;
+  more.hidden = true;
   if (!scope) return;
   if (scopeBusy?.generation === scope.generation) {
     status.textContent = "正在分析当前范围…";
   } else if (scope.anchor && scope.anchor === viewScopeAnchor()) {
     const details = `当前范围 ${scope.scopeIndexed}/${scope.scopeFiles} 个文件`;
-    if (scope.scopeSkipped) status.textContent = `${details} · ${scope.scopeSkipped} 个文件未纳入分析`;
+    if (scope.rust) {
+      const { indexed, partial, pending, profile, canContinue } = scope.rust;
+      const mode = profile.mode === "cargo" ? "Cargo" : profile.mode === "lightweight" ? "轻量" : "";
+      status.textContent = [details, `Rust${mode ? `（${mode}）` : ""} 已分析 ${indexed}`,
+        partial ? `不完整 ${partial}` : "", pending ? `待分析 ${pending}` : ""].filter(Boolean).join(" · ");
+      more.hidden = !canContinue;
+    } else if (scope.scopeSkipped) status.textContent = `${details} · ${scope.scopeSkipped} 个文件未纳入分析`;
     else if (scope.scopeIndexed < scope.scopeFiles) status.textContent = `${details} · 展开子目录可继续分析`;
     else status.textContent = details;
   } else {
@@ -155,10 +163,12 @@ function updateScopeStatus() {
 function viewScopeAnchor() {
   const { mode, anchor, file } = state.view;
   if (!anchor || mode === "overview" || anchor === ROOT) return "";
-  return mode === "directory" ? anchor : state.nodes.get(anchor)?.file || file || "";
+  if (mode === "directory") return anchor;
+  const fileId = state.nodes.get(anchor)?.file || file || "";
+  return state.nodes.get(fileId)?.generated ? "" : fileId;
 }
 
-function requestScope(id = viewScopeAnchor()) {
+function requestScope(id = viewScopeAnchor(), nextBatch = false) {
   const graph = state.graph;
   if (!id || !graph?.scope) {
     pendingScope = null;
@@ -166,11 +176,12 @@ function requestScope(id = viewScopeAnchor()) {
     return Promise.resolve();
   }
   const depth = state.view.mode === "trace" ? Number($("depth").value) : 2;
-  if (!scopeTask && graph.scope.anchor === id && graph.scope.depth === depth) {
+  if (!nextBatch && !scopeTask && graph.scope.anchor === id && graph.scope.depth === depth) {
     updateScopeStatus();
     return Promise.resolve();
   }
-  pendingScope = { id, depth, project: graph.project.id, generation: graph.scope.generation };
+  pendingScope = { id, depth, project: graph.project.id, generation: graph.scope.generation,
+    ...(nextBatch ? { nextBatch, revision: graph.project.revision } : {}) };
   scopeTask ||= analyzePendingScopes();
   return scopeTask;
 }
@@ -612,7 +623,7 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
     const heading = allHidden ? "当前视图的内容已隐藏" : waiting ? "当前文件尚无分析结果"
       : isFile ? "当前文件没有已索引的定义" : "没有可展示的源码文件";
     const hint = allHidden ? "勾选「隐藏」可查看。" : isFile ? "可以在右侧查看文件源码，或返回上一层。"
-      : "打开包含 Python、C++、JavaScript 或 TypeScript 源码的项目目录。";
+      : "打开包含 Python、C++、JavaScript、TypeScript 或 Rust 源码的项目目录。";
     empty.replaceChildren(element("strong", "", heading), element("p", "", hint));
   }
   const blockCount = (chart.blocks || []).filter(({ id }) => state.visible.has(id)).length;
@@ -705,7 +716,7 @@ function readOverview(container) {
 }
 
 function selectionHeading(node) {
-  const names = { folder: "文件夹", file: "文件", function: "函数", class: "类", type: "类型", variable: "变量", data: "数据", route: "页面路由", query: "查询" };
+  const names = { folder: "文件夹", file: "文件", function: "函数", class: "类", type: "类型", variable: "变量", data: "数据", route: "页面路由", query: "查询", script: "脚本" };
   const roles = { page: "页面组件", component: "组件", layout: "布局组件", handler: "路由处理函数" };
   const heading = element("h2", "");
   const type = COLUMN_DISPLAY[node.subtype]?.label ?? (roles[node.frameworkRole] || names[node.kind]);
@@ -742,7 +753,8 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
     const other = state.nodes.get(edge[direction]);
     const caller = state.nodes.get(edge.evidenceNode || edge.source);
     const row = element("div", "call-item");
-    const origin = edge.bridge ? " · 跨语言 · pybind11" : edge.refinement ? " · JARVIS 精查"
+    const bridgeNames = { pybind11: "pybind11", pyo3: "PyO3", "node-api": "Node-API", "python-subprocess": "Python 子进程" };
+    const origin = edge.bridge ? ` · 跨语言 · ${bridgeNames[edge.bridge.kind] || edge.bridge.kind}` : edge.refinement ? " · JARVIS 精查"
       : edge.dynamic && edge.analyzer === "pycg" ? " · PyCG" : edge.dynamic ? " · 候选" : "";
     const detail = edge.route || ["render", "event", "route"].includes(edge.kind)
       ? ` · ${edge.label}${edge.dynamic ? " · 候选" : ""}` : "";
@@ -757,7 +769,9 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
       if (query.ormModel) actions.append(action("模型定义", () => openEvidence(query.ormModel)));
     }
     if (edge.bridge) {
-      actions.append(action("绑定点", () => openEvidence(edge.bridge.node, edge.bridge.line)));
+      actions.append(action(edge.bridge.kind === "python-subprocess" ? "Python 脚本" : "绑定点",
+        () => openEvidence(edge.bridge.node, edge.bridge.line)));
+      if (["pyo3", "node-api"].includes(edge.bridge.kind)) actions.append(action("Rust 实现", () => openEvidence(edge.target)));
     }
     if (edge.transport) {
       actions.append(action("fetch 调用点", () => openEvidence(edge.transport.source, edge.transport.line)));
@@ -782,6 +796,15 @@ function codeDetails(container, node) {
     container.append(element("p", "", "已收录文件路径，展开文件视图后分析定义与关系。"));
     if (state.view.anchor !== node.id) container.append(action("打开文件视图", () => openStructure(node)));
     return;
+  }
+  if (node.analysisProgress?.state === "partial") {
+    const info = node.analysisProgress;
+    const labels = { neighbor: "已定位相邻文件，展开后分析其余关系。", "analyzer-missing": "未找到 rust-analyzer。",
+      "neighbor-limit": "已达到相邻文件的分析预算。", unreadable: "源码无法读取或超过单文件限制。",
+      incomplete: "语义分析未完成。" };
+    const label = info.reason === "budget" ? `已分析 ${info.functionsDone}/${info.functionsTotal} 个函数 · ${info.importsDone}/${info.importsTotal} 个导入位置。`
+      : labels[info.reason];
+    container.append(element("p", "", `Rust 分析不完整${label ? ` · ${label}` : ""}`));
   }
   if (node.signature) container.append(element("code", "signature", node.signature));
   if (node.dialect) {
@@ -884,13 +907,15 @@ function decorateCode(line, code, language) {
   const frontend = frontendNode({ language });
   const pattern = frontend
     ? /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:async|await|class|const|export|from|function|import|interface|let|new|return|type|var|if|else|true|false|null|undefined)\b/g
+    : language === "rust"
+    ? /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|\b(?:async|await|const|enum|fn|impl|let|match|mod|mut|pub|return|self|Self|struct|trait|type|unsafe|use|where|if|else|true|false)\b/g
     : language === "cpp"
     ? /\/\/.*$|#\s*\w+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:auto|class|const|constexpr|extern|namespace|private|public|return|struct|template|void|if|else|for|while|nullptr|true|false)\b/g
     : /#.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b(?:async|class|def|from|import|return|if|elif|else|for|in|while|with|yield|raise|try|except|None|True|False)\b/g;
   let offset = 0;
   for (const match of line.matchAll(pattern)) {
     code.append(document.createTextNode(line.slice(offset, match.index)));
-    const comment = match[0].startsWith(frontend || language === "cpp" ? "//" : "#");
+    const comment = match[0].startsWith(frontend || language === "cpp" || language === "rust" ? "//" : "#");
     code.append(element("span", comment ? "comment" : "token", match[0]));
     offset = match.index + match[0].length;
   }
@@ -1092,6 +1117,7 @@ async function load(data, keepSelection = false) {
 }
 
 $("search").addEventListener("input", () => { if (state.graph) renderTree(); });
+$("scope-more").addEventListener("click", () => requestScope(viewScopeAnchor(), true));
 const treeToggle = $("tree-toggle");
 function showTree(open) {
   $("project-sidebar").hidden = !open;

@@ -45,6 +45,11 @@ def project_layout(root):
         where = table(table(setuptools, "packages"), "find").get("where", [])
         if isinstance(where, list) and where:
             return {PurePosixPath(path).parts for path in where if isinstance(path, str)}
+        python_source = table(tool, "maturin").get("python-source")
+        if isinstance(python_source, str) and python_source:
+            source = PurePosixPath(python_source)
+            if not source.is_absolute() and ".." not in source.parts:
+                return {source.parts}
         # Preserve the conventional unconfigured src layout unless src is a package.
         if not root.joinpath(*directory, "src", "__init__.py").is_file():
             return {("src",)}

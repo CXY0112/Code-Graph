@@ -2,12 +2,13 @@
 const fs = require("node:fs");
 const { posix: path } = require("node:path");
 const ts = require("typescript");
+const { nativeResolver } = require("./typescript_native.cjs");
 const { createFramework } = require("./next_app.cjs");
 const { requestFlow } = require("./request_flow.cjs");
 
 const ROOT = "/project";
 const LIMIT = 30000;
-const { documents, configs } = JSON.parse(fs.readFileSync(0, "utf8"));
+const { documents, configs, nativeBindings } = JSON.parse(fs.readFileSync(0, "utf8"));
 const absolute = (name) => path.resolve(ROOT, name);
 const canonical = (name) => ts.sys.useCaseSensitiveFileNames ? absolute(name) : absolute(name).toLowerCase();
 const names = new Map(Object.keys(documents).map((name) => [canonical(name), name]));
@@ -58,7 +59,7 @@ for (const name of names.values()) {
   projects.get(config).push(absolute(name));
 }
 
-const graph = { version: ts.version, symbols: [], calls: [], imports: [], references: [], requests: [], framework: [],
+const graph = { version: ts.version, symbols: [], calls: [], imports: [], references: [], requests: [], framework: [], nativeCalls: [],
   handlers: [], rewrites: [], entries: [], errors: {} };
 const programs = [];
 const declarations = new Map();
@@ -163,6 +164,7 @@ function unshadowed(checker, expression, name) {
 const framework = createFramework({ configs, programs, graph, canonical, span, resolved, resolveSymbol });
 const requests = requestFlow(graph, framework, site, unshadowed);
 for (const { checker, options, entries } of programs) {
+  const native = nativeBindings ? nativeResolver(checker, entries) : null;
   for (const { file, root, owners } of entries) {
     const callTargets = new WeakSet();
     const walk = (node, owner, scope) => {
@@ -185,6 +187,9 @@ for (const { checker, options, entries } of programs) {
         if (target && graph.calls.length < LIMIT) {
           graph.calls.push(site(file, node, owner, target, node.expression.getText(file).slice(0, 160)));
           callTargets.add(callee);
+        } else if (native && graph.nativeCalls.length < LIMIT) {
+          const binding = native(node);
+          if (binding) graph.nativeCalls.push({ ...site(file, node, owner, null, node.expression.getText(file).slice(0, 160)), ...binding });
         }
         if (ts.isCallExpression(node)) requests.observe(file, node, owner, scope, checker, target);
       }

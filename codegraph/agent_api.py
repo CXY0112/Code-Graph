@@ -49,6 +49,7 @@ class AgentQuery:
     def project(self):
         graph = self.index.graph
         return {"analyzer": self.index.analyzer, "analyzers": graph["analyzers"],
+                **({"rustProfile": graph["rustAnalysis"]["profile"]} if "rustAnalysis" in graph else {}),
                 "root": self.reference(self.index.nodes[ROOT]),
                 "counts": {name: len(graph[name]) for name in
                            ("nodes", "folders", "calls", "imports", "references", "requests", "framework", "dataRelations", "columnRelations")
@@ -99,9 +100,13 @@ class AgentQuery:
                 definition = self.index.nodes[model]
                 result["query"].update(orm=query["orm"], model=self.evidence(definition, definition["line"]))
         if binding := site.get("bridge"):
+            definition = self.index.nodes[binding["node"]]
+            evidence = self.evidence_at(definition, binding) if "endLine" in binding else {
+                **self.evidence(definition, binding["line"]), "column": binding["column"]}
             result["bridge"] = {"kind": binding["kind"], "export": binding["export"],
-                                "evidence": {**self.evidence(self.index.nodes[binding["node"]], binding["line"]),
-                                             "column": binding["column"]}}
+                                "evidence": evidence}
+            if binding["kind"] in {"pyo3", "node-api"}:
+                result["bridge"]["implementation"] = self.evidence(query, query["line"])
         if route := site.get("route"):
             result["route"] = {"method": route["method"], "path": route["path"],
                                "evidence": self.evidence_at(self.index.nodes[route["node"]], route)}

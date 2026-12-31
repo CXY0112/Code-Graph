@@ -5,7 +5,7 @@
 | GET 路径 | 参数与结果 |
 | --- | --- |
 | `project` | 项目标识、版本、每种语言的分析器能力、摘要与入口引用 |
-| `search` | `q` 为搜索词，可指定 `kind` 为 `folder`、`file`、`class`、`function`、`type`、`variable`、`data`、`query` 或 `route`。`language` 可取 `python`、`cpp`、`javascript`、`typescript`、`sql` 或 `cypher`。可用 `role` 查 `component`、`page`、`layout`、`handler` 或 `route`。`limit` 默认 20，上限 100。结果包含节点和引用。 |
+| `search` | `q` 为搜索词，可指定 `kind` 为 `folder`、`file`、`class`、`function`、`type`、`variable`、`data`、`query`、`route` 或 `script`。`language` 可取 `python`、`cpp`、`javascript`、`typescript`、`rust`、`sql` 或 `cypher`。可用 `role` 查 `component`、`page`、`layout`、`handler` 或 `route`。`limit` 默认 20，上限 100。结果包含节点和引用。 |
 | `node` | `id` 为节点标识。返回定义、引用、直接子节点和未解析线索。`limit` 限制子节点和未解析线索各自的数量，默认 20，上限 100。`offset` 为子节点列表的起始序号，从 1 开始。 |
 | `relations` | `id` 为节点标识。`direction` 可取 `dependencies`、`dependents`、`both`，默认 `both`。`kind` 可取 `all`、`call`、`import`、`reference`、`request`、`read`、`write`、`route`、`render`、`event`、`column-read`、`column-write` 或 `lineage`。可用 `analyzer` 限定来源。`depth` 默认 1，上限 5。`limit` 默认 40，上限 200。 |
 | `source` | `id` 为节点标识，`line` 可指定源码行，默认从定义开始。返回源码窗口、行号范围和链接。 |
@@ -21,6 +21,12 @@
 通过同源 `POST /api/v1/precision` 启动精查，JSON 提供 `id`、`project` 和 `revision`，请求头 `Origin` 使用当前工作台地址。精查支持文件、函数和数据节点。用 GET 查询状态，结束后从 `candidates` 或 `dispatch` 获取结果。`refinement` 记录 JARVIS 来源、入口和定位依据。JARVIS 输出是调用者与目标配对，调用点来自可唯一核对的源码证据。精查结果属于候选。
 
 跨语言调用额外返回 `bridge.kind`、`bridge.export` 和 `bridge.evidence`。`evidence.open` 打开 Python 调用点，`bridge.evidence.open` 打开 C++ 绑定声明，关系中被调用节点的 `reference.open` 打开 C++ 定义。
+
+Rust 的调用、导入和引用可用 `analyzer=rust-analyzer` 查找。Rust 启动内嵌 Python 脚本的边使用 `analyzer=python-subprocess` 和 `bridge.kind=python-subprocess`。`evidence` 定位 Rust 调用，`bridge.evidence` 定位 Python 字符串的源码范围，目标节点为 `kind=script`。
+
+Python → Rust 的 PyO3 边使用 `analyzer=pyo3`，JS/TS → Rust 的 napi-rs 边使用 `analyzer=node-api`。顶层 `evidence` 定位调用点，`bridge.evidence` 定位导出或注册位置，`bridge.implementation` 定位 Rust 实现。`bridge.export` 提供解析到的导出名。
+
+Rust 文件节点的 `analysisState` 可能为 `catalog`、`partial` 或 `indexed`，`analysisProgress` 提供当前文件的进度和原因。`scope.rust` 汇总 `indexed`、`partial`、`pending` 与 `canContinue`。当前视图可继续时，以 `POST /api/v1/analyze` 提交同一个 `id`、`depth`、`project`、`generation`，同时传入当前 `revision` 和 `nextBatch: true`。下一批结果合并到当前图谱，响应返回新版本。过期版本返回 HTTP 409。
 
 框架边使用 `route`、`render` 和 `event`。通过 `search?kind=route` 定位 Next.js 页面路由，再逐跳查询页面、布局、JSX 组件或事件处理函数。
 

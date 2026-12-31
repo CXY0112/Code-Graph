@@ -5,7 +5,8 @@ export function frontendNode(node) {
 }
 
 export function fileMember(node) {
-  return ["function", "query"].includes(node?.kind) || (frontendNode(node) && ["class", "type", "variable", "route"].includes(node.kind));
+  return ["function", "query", "script"].includes(node?.kind) || ((frontendNode(node) || node?.language === "rust") &&
+    ["class", "type", "variable", "route"].includes(node.kind));
 }
 
 export function hierarchy(graph) {

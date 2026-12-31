@@ -23,6 +23,7 @@ class FrontendIndex:
     calls: list = field(default_factory=list)
     imports: list = field(default_factory=list)
     references: list = field(default_factory=list)
+    native_calls: list = field(default_factory=list)
     requests: list = field(default_factory=list)
     handlers: list = field(default_factory=list)
     rewrites: list = field(default_factory=list)
@@ -59,7 +60,7 @@ def configs_for(root, documents):
     return configs
 
 
-def scan(root, scope=None, *, paths=None):
+def scan(root, scope=None, *, paths=None, native_bindings=False):
     target = (root / scope).resolve(strict=True) if scope else root
     if not target.is_dir() or not target.is_relative_to(root):
         raise ValueError("前端扫描目录必须位于项目内")
@@ -95,7 +96,8 @@ def scan(root, scope=None, *, paths=None):
         index.warnings.append("JS/TS 文件可浏览。安装 Node.js 后请在 Code Graph 目录运行 npm ci，再刷新蓝图。")
         return index
     try:
-        payload = json.dumps({"documents": documents, "configs": configs_for(root, documents)}, ensure_ascii=False)
+        payload = json.dumps({"documents": documents, "configs": configs_for(root, documents),
+                              "nativeBindings": native_bindings}, ensure_ascii=False)
         response = subprocess.run([node, str(RUNNER)], input=payload.encode("utf-8"), capture_output=True,
                                   cwd=RUNNER.parent, timeout=TIMEOUT, check=True,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -116,6 +118,7 @@ def scan(root, scope=None, *, paths=None):
     index.calls = report["calls"]
     index.imports = report["imports"]
     index.references = report["references"]
+    index.native_calls = report["nativeCalls"]
     index.requests = report["requests"]
     index.handlers = report["handlers"]
     index.rewrites = report["rewrites"]

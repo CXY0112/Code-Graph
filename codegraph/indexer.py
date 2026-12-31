@@ -64,6 +64,8 @@ def source_paths(root: Path, suffixes, onerror=None):
         base = Path(directory)
         folders[:] = sorted(name for name in folders if not name.startswith(".")
                             and name not in IGNORED_DIRS and not is_link(base / name))
+        if "target" in folders and (base / "Cargo.toml").is_file():
+            folders.remove("target")
         for name in sorted(files):
             path = base / name
             if path.suffix.lower() in suffixes and not name.startswith(".") and not is_link(path):
@@ -446,7 +448,7 @@ def configured_entries(root, resolver, project_path=""):
     return entries
 
 
-def bridge_for(scope, expression, bindings):
+def bridge_for(scope, expression, bindings, resolver):
     attributes = []
     while isinstance(expression, ast.Attribute):
         attributes.append(expression.attr)
@@ -457,8 +459,28 @@ def bridge_for(scope, expression, bindings):
     if len(matches) != 1:
         return None
     kind, name = next(iter(matches))
-    if kind in {"imported", "module"}:
-        return bindings.get(".".join([name, *reversed(attributes)]))
+    if kind not in {"imported", "module"}:
+        return None
+    qualified = ".".join([name, *reversed(attributes)])
+    project = resolver.projects[scope.owner]
+    visited = set()
+    while qualified not in visited and len(visited) < 24:
+        visited.add(qualified)
+        if qualified in bindings:
+            return bindings[qualified]
+        parts = qualified.split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            module = resolver.module(".".join(parts[:end]), project)
+            if module:
+                candidates = module.root_scope.bindings.get(parts[end], ())
+                if len(candidates) == 1:
+                    kind, target = next(iter(candidates))
+                    if kind in {"module", "imported"}:
+                        qualified = ".".join([target, *parts[end + 1:]])
+                        break
+                return None
+        else:
+            return None
 
 
 def extract_relationships(collectors, nodes, resolver, instance_calls, bindings):
@@ -486,11 +508,11 @@ def extract_relationships(collectors, nodes, resolver, instance_calls, bindings)
                 if in_main:
                     guard_targets.add(target)
             else:
-                bridge = bridge_for(scope, call.func, bindings) if bindings else None
+                bridge = bridge_for(scope, call.func, bindings, resolver) if bindings else None
                 if bridge:
                     bridges.append({"source": scope.owner, "target": bridge["target"], "line": call.lineno,
                                     "column": call.col_offset, "endLine": call.end_lineno, "endColumn": call.end_col_offset,
-                                    "label": label, "analyzer": "pybind11", "bridge": bridge})
+                                    "label": label, "analyzer": bridge["kind"], "bridge": bridge})
                     continue
                 unknown[scope.owner].append({"line": call.lineno, "label": label, "column": call.col_offset,
                                              "endLine": call.end_lineno, "endColumn": call.end_col_offset})

@@ -25,8 +25,8 @@ export const COLUMN_DISPLAY = {
 };
 
 export function kindIcon(kind, language, subtype) {
-  const extensions = { cpp: "C++", python: "py", typescript: "TS", javascript: "JS", sql: "SQL", cypher: "CY" };
-  const labels = { folder: "▦", file: extensions[language], class: "C", function: "ƒ", data: "D", type: "T", variable: "v", route: "↗", query: "Q" };
+  const extensions = { cpp: "C++", rust: "Rs", python: "py", typescript: "TS", javascript: "JS", sql: "SQL", cypher: "CY" };
+  const labels = { folder: "▦", file: extensions[language], class: "C", function: "ƒ", data: "D", type: "T", variable: "v", route: "↗", query: "Q", script: "py" };
   const column = COLUMN_DISPLAY[subtype];
   const icon = element("span", `kind ${kind}${column ? ` ${subtype}` : ""}`, column?.icon ?? labels[kind]);
   icon.setAttribute("aria-hidden", "true");

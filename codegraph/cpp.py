@@ -3,13 +3,11 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import re
 import shutil
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from .clangd import Clangd, ClangdError
+from .lsp import Symbols, point, source_range, utf8_column
 
 
 EXTENSIONS = frozenset({".cpp", ".cc", ".cxx", ".c++", ".h", ".hpp", ".hh", ".hxx"})
@@ -33,16 +31,6 @@ class CppIndex:
     active: bool = False
 
 
-def point(position):
-    return position["line"], position["character"]
-
-
-def utf8_column(lines, position):
-    line, column = point(position)
-    text = lines[line] if 0 <= line < len(lines) else ""
-    return len(text.encode("utf-16-le")[:column * 2].decode("utf-16-le", errors="ignore").encode("utf-8"))
-
-
 def followed_by_call(lines, position):
     line, column = point(position)
     if line >= len(lines):
@@ -64,67 +52,9 @@ def followed_by_call(lines, position):
 
 
 def edge(index, caller, target, span):
-    start, end = span["start"], span["end"]
     lines = index.sources[caller["path"]]
     return {"source": caller["id"], "target": target["id"], "label": target["name"], "analyzer": "clangd",
-            "line": start["line"] + 1, "column": utf8_column(lines, start),
-            "endLine": end["line"] + 1, "endColumn": utf8_column(lines, end)}
-
-
-class Symbols:
-    def __init__(self, root, index):
-        self.root = root
-        self.index = index
-        self.locations = {}
-        self.spans = defaultdict(list)
-        self.functions = []
-
-    def path(self, uri):
-        url = urlsplit(uri)
-        if url.scheme != "file" or url.netloc not in {"", "localhost"}:
-            return None
-        try:
-            return Path(url2pathname(url.path)).resolve().relative_to(self.root).as_posix()
-        except (OSError, ValueError):
-            return None
-
-    def add(self, file, uri, symbol, parent, prefix=""):
-        if "selectionRange" not in symbol:
-            return  # clangd supports hierarchical DocumentSymbol results.
-        path = file["path"]
-        start = symbol["selectionRange"]["start"]
-        line, column = point(start)
-        name = symbol["name"]
-        qualified = prefix + name
-        kind = KINDS.get(symbol["kind"])
-        if kind:
-            node_id = f"cpp:{path}:{line + 1}:{column}"
-            span = symbol["range"]
-            node = {"id": node_id, "kind": kind, "language": "cpp", "name": name,
-                    "qualified": qualified, "path": path, "line": line + 1,
-                    "end": span["end"]["line"] + 1, "parent": parent, "group": file["group"],
-                    "signature": symbol.get("detail", ""), "doc": ""}
-            self.index.nodes[node_id] = node
-            self.locations[path, line, column] = node
-            self.spans[path].append((point(span["start"]), point(span["end"]), node))
-            if kind == "function":
-                self.functions.append((node, uri, start))
-            parent = node_id
-        prefix = qualified + "::" if kind or symbol["kind"] == 3 else prefix
-        for child in symbol.get("children", ()):
-            self.add(file, uri, child, parent, prefix)
-
-    def defined_at(self, uri, span):
-        path = self.path(uri)
-        return self.locations.get((path, *point(span["start"])))
-
-    def enclosing(self, uri, span):
-        path = self.path(uri)
-        position = point(span["start"])
-        for start, end, node in self.spans.get(path, ()):
-            if start <= position < end and node["kind"] == "function":
-                return node
-        return self.index.nodes.get(f"f:{path}")
+            **source_range(lines, span)}
 
 
 def exports(text):
@@ -252,7 +182,7 @@ def scan(root, paths, warnings):
                      if (directory / "compile_commands.json").is_file()), None)
     if database is None:
         index.warnings.append("未找到 compile_commands.json，clangd 使用默认编译参数，C++ 解析可能不完整。")
-    symbols = Symbols(root, index)
+    symbols = Symbols(root, index, "cpp", KINDS)
     try:
         with Clangd(executable, root, database) as server:
             index.version = server.initialize()
@@ -265,8 +195,8 @@ def scan(root, paths, warnings):
                 file = index.nodes[f"f:{path}"]
                 for symbol in server.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}) or ():
                     symbols.add(file, uri, symbol, file["id"])
-            for spans in symbols.spans.values():
-                spans.sort(key=lambda entry: (-entry[0][0], -entry[0][1], entry[1]))
+            for path in symbols.spans:
+                symbols.sort_spans(path)
             if len(symbols.functions) > MAX_FUNCTIONS:
                 index.warnings.append(f"已达到 {MAX_FUNCTIONS} 个 C++ 函数的调用和引用扫描上限。")
             scan_relations(server, root, index, symbols, documents)

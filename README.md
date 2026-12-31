@@ -1,17 +1,17 @@
 # Code Graph
 
-Code Graph 是一个本地代码蓝图，支持 Python、C++、JavaScript 和 TypeScript。打开一个陌生项目后，可以浏览模块关系、从入口沿调用下钻，并打开对应的源码和证据。
+Code Graph 是一个本地代码蓝图，支持 Python、C++、JavaScript、TypeScript 和 Rust。打开一个陌生项目后，可以浏览模块关系、从入口沿调用下钻，并打开对应的源码和证据。
 
-## 本次更新
+## 本次更新 · Rust
 
-- **多数据库支持**。追踪 MySQL、SQLite 的表和视图读写，以及 Neo4j 的标签和关系类型。
-- **列级血缘**。从结果列或目标列反查来源列，画布和详情区分表字段与查询结果列。
-- **ORM**。从常见 SQLAlchemy 和 Django 调用跳到模型定义，查看映射的表和字段。
-- **动态拼接查询**。识别 Python 字符串拼接、f-string 和有限分支，含运行时值的查询可在「动态分析」中查看候选。
+- 接入 `rust-analyzer`，按需查看 Rust 定义、调用、引用和导入，并跳转到源码。
+- 支持 PyO3、Node-API 和 Rust 启动内嵌 Python 脚本。跨语言调用可在画布和 Agent API 中查看源码证据。
+- 支持 Cargo feature 和目标平台。可信项目可启用离线 Cargo 分析，补齐构建脚本生成代码和过程宏的关系。
+- 大型 Rust 目录显示分析覆盖情况，可分批补齐并保留已有关系。
 
 ## 后续计划
 
-接下来扩大数据库客户端和框架的覆盖，再扩展 Rust，并完善 Agent Skill 的代码诊断和修改影响分析能力。
+下一阶段重点优化图谱交互与 Agent Harness 适配。改进项目导航、画布钻取和源码定位，并完善 Agent API、Skill 与画布的联动，让 Harness 中的 Agent 能按需查询图谱、引用节点和回跳源码。
 
 ## 运行
 
@@ -59,6 +59,18 @@ python -m pip install pybind11
 cmake -S examples/python_cpp -B examples/python_cpp/build -G Ninja "-Dpybind11_DIR=$(python -m pybind11 --cmakedir)"
 python -m codegraph examples/python_cpp
 ```
+
+## Rust
+
+将 `rust-analyzer` 加入 PATH，或用 `CODEGRAPH_RUST_ANALYZER` 指定可执行文件。`.rs` 文件进入全仓目录，展开文件或子目录后，工作台读取本地 `Cargo.toml` 生成项目信息，按需索引 Rust 定义、调用、引用与导入。可解析的一跳目标也会补到当前图谱。
+
+默认轻量分析读取本地 Cargo 工作区成员与路径依赖，支持 `--rust-feature crate/feature`、`--rust-no-default-features` 和 `--rust-target`。展开大目录时，底栏区分已分析、待分析与不完整的 Rust 文件。点击「继续分析 Rust」会补齐下一批文件、函数或导入位置，并保留已经找到的关系。 [rust-analyzer 安装](https://rust-analyzer.github.io/book/rust_analyzer_binary.html)
+
+需要用到外部依赖、构建脚本生成代码或过程宏时，可对可信项目启动 `python -m codegraph <项目路径> --rust-trusted`。该模式只对启动时指定的项目生效，需要可用的 Cargo、工具链和本地依赖缓存，会运行离线 Cargo 检查、构建脚本和过程宏。图谱展示项目内的位置信息。 [rust-analyzer 工作区执行行为](https://rust-analyzer.github.io/book/security.html)
+
+Rust 中可静态定位的 `python3 -c` 内嵌脚本作为独立节点显示，详情可跳到 Rust 子进程调用点和 Python 脚本位置。Agent API 返回同一组证据。
+
+Python 可沿 PyO3 的显式函数导出定位注册点和实现，支持导出重命名和 Maturin 的混合包路径。JS/TS 可沿静态可定位的 Node-API 模块加载定位 napi-rs 的导出函数、构造函数和显式方法。画布提供「绑定点」和「Rust 实现」跳转，Agent API 返回调用、绑定与实现三处证据。
 
 ## SQL 与 Neo4j
 

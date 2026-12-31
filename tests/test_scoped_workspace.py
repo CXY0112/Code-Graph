@@ -76,6 +76,10 @@ class ScopedWorkspaceTest(unittest.TestCase):
         self.assertEqual(get("/api/v1/project")["scope"], scoped["scope"])
         self.assertEqual(get("/api/v1/search", q="run", kind="function")["total"], 1)
         self.assertEqual(get("/api/project")["project"]["revision"], scoped["project"]["revision"])
+        with self.assertRaises(HTTPError) as stale_batch:
+            post("/api/v1/analyze", {**identity, "id": "d:app", "nextBatch": True,
+                                     "revision": catalog["project"]["revision"]})
+        self.assertEqual(stale_batch.exception.code, 409)
         refreshed = post("/api/project", {})
         self.assertEqual(refreshed["scope"]["indexedFiles"], 0)
         with self.assertRaises(HTTPError) as stale:

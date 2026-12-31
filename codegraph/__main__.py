@@ -15,6 +15,7 @@ from .agent_api import PREFIX, AgentQuery, QueryError
 from .analysis import Analyzer
 from .precision import Precision
 from .scoped_workspace import ScopedWorkspace
+from .rust_project import RustOptions
 from .workspace import index_workspace
 
 
@@ -169,7 +170,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def analyze_scope(self, params):
         node_id, depth = params.get("id"), params.get("depth", 2)
-        if not isinstance(node_id, str) or type(depth) is not int or not 1 <= depth <= 5:
+        advance = params.get("nextBatch", False)
+        if not isinstance(node_id, str) or type(depth) is not int or not 1 <= depth <= 5 or type(advance) is not bool:
             self.json(400, {"error": "请指定要分析的节点，深度应为 1 到 5"})
             return
         with self.server.lock:
@@ -187,10 +189,14 @@ class Handler(BaseHTTPRequestHandler):
         anchor = node_id if node["kind"] == "folder" else node["file"]
         try:
             with workspace.lock:
-                if self.server.workspace is not workspace:
-                    self.json(409, {"error": "项目目录已更新，请重新打开当前视图"})
-                    return
-                project = workspace.analyze(anchor, depth)
+                with self.server.lock:
+                    current = self.server.project
+                    if (self.server.workspace is not workspace or advance and
+                            (params.get("revision") != current.identity["revision"]
+                             or current.graph["scope"]["anchor"] != anchor or current.graph["scope"]["depth"] != depth)):
+                        self.json(409, {"error": "分析范围已更新，请重新打开当前视图"})
+                        return
+                project = workspace.analyze(anchor, depth, next_batch=advance)
                 with self.server.lock:
                     if self.server.workspace is not workspace:
                         self.json(409, {"error": "项目目录已更新，请重新打开当前视图"})
@@ -242,17 +248,24 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="在浏览器里浏览 Python、C++、JS 和 TS 项目的结构与调用关系")
+    parser = argparse.ArgumentParser(description="在浏览器里浏览 Python、C++、JS、TS 和 Rust 项目的结构与调用关系")
     parser.add_argument("project", nargs="?", type=Path, default=DEMO)
     parser.add_argument("--frontend-scope", type=Path, help="在项目内限定 JS/TS 扫描目录")
+    parser.add_argument("--rust-feature", action="append", default=[], help="启用 Rust feature，可重复指定 crate/feature")
+    parser.add_argument("--rust-no-default-features", action="store_true", help="关闭 Rust 工作区的默认 feature")
+    parser.add_argument("--rust-target", help="按指定 Rust 目标三元组分析")
+    parser.add_argument("--rust-trusted", action="store_true", help="仅对启动时指定的项目使用本地 Cargo 缓存，允许运行构建脚本和过程宏")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     try:
         project = args.project.expanduser().resolve(strict=True)
+        rust_options = RustOptions(tuple(args.rust_feature), args.rust_target, args.rust_trusted, not args.rust_no_default_features)
 
         def scope_factory(path):
-            return ScopedWorkspace(path, frontend_scope=args.frontend_scope if path.resolve() == project else None)
+            is_initial = path.resolve() == project
+            return ScopedWorkspace(path, frontend_scope=args.frontend_scope if is_initial else None,
+                                   rust_options=rust_options if is_initial else RustOptions())
 
         server = Workbench(args.port, project, scope_factory=scope_factory)
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
