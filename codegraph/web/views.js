@@ -5,7 +5,7 @@ export function frontendNode(node) {
 }
 
 export function fileMember(node) {
-  return node?.kind === "function" || (frontendNode(node) && ["class", "type", "variable", "route"].includes(node.kind));
+  return ["function", "query"].includes(node?.kind) || (frontendNode(node) && ["class", "type", "variable", "route"].includes(node.kind));
 }
 
 export function hierarchy(graph) {
@@ -77,7 +77,7 @@ export function overview(index, graph, filters) {
     for (const site of sites) {
       const actor = classify(site.evidenceNode)?.id;
       const [from, to] = site.kind === "read" ? [actor, id] : [id, actor];
-      edgeBetween(edges, from, to, site.kind);
+      edgeBetween(edges, from, to, site.kind, site.dynamic);
     }
   }
   return chart(index, visible, edges, new Map());
@@ -105,7 +105,7 @@ export function directory(index, graph, anchor, filters) {
   const edges = new Map();
 
   for (const file of direct.filter((node) => node.kind === "file")) {
-    const members = (index.members.get(file.id) || []).map((node) => node.id);
+    const members = (index.members.get(file.id) || []).filter((node) => filters.dynamic || !node.dynamic).map((node) => node.id);
     addBlock(blocks, file.id, members, false);
     for (const id of members) visible.add(id);
   }
@@ -150,13 +150,13 @@ export function directory(index, graph, anchor, filters) {
     if (block && !block.external) block.members.add(id);
     const actor = endpoint(code, local);
     const [from, to] = site.kind === "read" ? [actor, id] : [id, actor];
-    edgeBetween(edges, from, to, site.kind);
+    edgeBetween(edges, from, to, site.kind, site.dynamic);
   }
   return chart(index, visible, edges, blocks);
 }
 
 export function fileView(index, graph, anchor, filters = { calls: true, data: true }) {
-  const visible = new Set((index.members.get(anchor) || []).map((node) => node.id));
+  const visible = new Set((index.members.get(anchor) || []).filter((node) => filters.dynamic || !node.dynamic).map((node) => node.id));
   const blocks = new Map();
   const edges = new Map();
 
@@ -173,22 +173,31 @@ export function fileView(index, graph, anchor, filters = { calls: true, data: tr
       const from = index.nodes.get(source);
       const to = index.nodes.get(target);
       if (from?.file !== anchor && to?.file !== anchor) continue;
-      if (kind === "calls" && !frontendNode(from) && !frontendNode(to) && (!fileMember(from) || !fileMember(to))) continue;
+      if (kind === "calls" && to.kind !== "query" && !frontendNode(from) && !frontendNode(to) &&
+          (!fileMember(from) || !fileMember(to))) continue;
       include(from);
       include(to);
       edgeBetween(edges, source, target, kind, dynamic);
     }
   }
   const sites = filters.data ? graph.dataRelations || [] : [];
+  const localQueries = new Set((filters.calls ? graph.calls || [] : []).filter(({ source, target }) =>
+    index.nodes.get(source)?.file === anchor && index.nodes.get(target)?.kind === "query").map(({ target }) => target));
   const relevant = new Set(sites.flatMap(({ source, target, evidenceNode, kind }) => {
     const data = kind === "read" ? target : source;
-    return [data, evidenceNode].some((id) => index.nodes.get(id)?.file === anchor) ? [data] : [];
+    return localQueries.has(evidenceNode) || [data, evidenceNode].some((id) => index.nodes.get(id)?.file === anchor) ? [data] : [];
   }));
-  for (const { source, target, kind } of sites) {
+  for (const { source, target, kind, dynamic } of sites) {
     if (!relevant.has(kind === "read" ? target : source)) continue;
     include(index.nodes.get(source));
     include(index.nodes.get(target));
-    edgeBetween(edges, source, target, kind);
+    edgeBetween(edges, source, target, kind, dynamic);
+  }
+  for (const { source, target, evidenceNode, kind, dynamic } of filters.columns ? graph.columnRelations || [] : []) {
+    if (!localQueries.has(evidenceNode) && ![source, target, evidenceNode].some((id) => index.nodes.get(id)?.file === anchor)) continue;
+    include(index.nodes.get(source));
+    include(index.nodes.get(target));
+    edgeBetween(edges, source, target, kind, dynamic);
   }
   return chart(index, visible, edges, blocks);
 }

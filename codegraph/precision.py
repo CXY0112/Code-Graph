@@ -45,8 +45,15 @@ def entry_points(index, node):
                                          item["line"], item["id"]))
         return functions[:MAX_ENTRIES]
     if node["kind"] == "data":
-        sides = {kind: deque(dict.fromkeys(site["evidenceNode"] for edge_kind, site in relations
-                                           if edge_kind == kind and python_function(index.nodes[site["evidenceNode"]])))
+        def actors(site):
+            evidence = index.nodes[site["evidenceNode"]]
+            if evidence["kind"] == "query":
+                return [edge["source"] for kind, edge in index.incoming[evidence["id"]]
+                        if kind == "call" and python_function(index.nodes[edge["source"]])]
+            return [evidence["id"]] if python_function(evidence) else []
+
+        sides = {kind: deque(dict.fromkeys(actor for edge_kind, site in relations if edge_kind in {kind, f"column-{kind}"}
+                                           for actor in actors(site)))
                  for kind, relations in (("write", index.outgoing[node["id"]]), ("read", index.incoming[node["id"]]))}
         chosen = {}
         while len(chosen) < MAX_ENTRIES and any(sides.values()):

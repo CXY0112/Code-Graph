@@ -4,14 +4,14 @@ Code Graph 是一个本地代码蓝图，支持 Python、C++、JavaScript 和 Ty
 
 ## 本次更新
 
-- 改进 Python 包识别和数据读写分析，支持静态／动态切换及按需精查。
-- 接入 C++ 分析和 Python／C++ 绑定关系，提供 Agent API 查询源码证据。
-- 支持 JavaScript、TypeScript 及 React／Next.js 关系，能从页面组件追踪到后端接口。
-- 增加画布聚焦、临时隐藏、缩略图和双击展开。
+- **多数据库支持**。追踪 MySQL、SQLite 的表和视图读写，以及 Neo4j 的标签和关系类型。
+- **列级血缘**。从结果列或目标列反查来源列，画布和详情区分表字段与查询结果列。
+- **ORM**。从常见 SQLAlchemy 和 Django 调用跳到模型定义，查看映射的表和字段。
+- **动态拼接查询**。识别 Python 字符串拼接、f-string 和有限分支，含运行时值的查询可在「动态分析」中查看候选。
 
 ## 后续计划
 
-接下来补充前端框架的专有关系，再扩展 SQL 和 Rust，并完善 Agent Skill 的代码诊断和修改影响分析能力。
+接下来扩大数据库客户端和框架的覆盖，再扩展 Rust，并完善 Agent Skill 的代码诊断和修改影响分析能力。
 
 ## 运行
 
@@ -59,6 +59,17 @@ python -m pip install pybind11
 cmake -S examples/python_cpp -B examples/python_cpp/build -G Ninja "-Dpybind11_DIR=$(python -m pybind11 --cmakedir)"
 python -m codegraph examples/python_cpp
 ```
+
+## SQL 与 Neo4j
+
+勾选画布顶部的「数据」，可查看查询节点与数据表、视图、Neo4j 标签和关系类型之间的读写边。在后端函数的详情中可以打开查询执行点和查询源码，也可以通过 Agent API 查询同一组关系和证据。分析只读取源码，无需启动数据库。
+
+- MySQL 和 SQLite 使用 SQLGlot 解析 `.sql` 文件及 Python 驱动中可静态提取的 SQL。SQL 文件可用 `-- dialect: mysql` 或 `-- dialect: sqlite` 显式指定方言。扫描也会参考 `mysql/` 或 `sqlite/` 目录及可识别的方言语法。
+- Neo4j 支持 `.cypher` 文件与 Python 驱动中可静态提取的 Cypher。首版识别 `MATCH`、`CREATE`、`MERGE` 以及可追到已绑定变量的写入。
+- Python 调用覆盖 `sqlite3`、`pymysql`、`mysql.connector`、`MySQLdb`、`aiomysql` 和 `neo4j`。字面量查询、局部查询变量和可定位的查询文件可保留调用点与源码位置。
+- 文件视图和调用路径可开启「列血缘」，查看查询结果或目标列来自哪些源列。常见 `SELECT`、CTE、`INSERT SELECT`、建表或视图查询和单表 `UPDATE` 均可追踪。可用的表结构用于展开 `*`，归属不明确的列会省略。
+- SQLAlchemy 和 Django 的常用查询可跳到模型定义，识别字段映射后的实际列名。跨表 ORM 关联、自定义管理器和运行时生成的模型需要更多上下文。
+- Python 的字符串拼接、f-string、`.format()`、常见 `%` 格式化及有限字符串分支可静态分析。完整常量归入静态结果，含运行时值或分支的结果在「动态分析」中显示为候选。无法确定的表名保持待确认。
 
 ## 试用路径
 

@@ -40,6 +40,7 @@
           <label><input id="show-calls" type="checkbox" checked>调用</label>
           <label><input id="show-imports" type="checkbox" checked>导入</label>
           <label><input id="show-data" type="checkbox">数据</label>
+          <label hidden><input id="show-columns" type="checkbox">列血缘</label>
           <label title="勾选后显示已隐藏的节点和边"><input id="show-hidden" type="checkbox"
             aria-label="显示已隐藏的内容">隐藏</label>
           <label hidden><input id="show-references" type="checkbox">引用</label>
@@ -105,6 +106,7 @@
               <div><dt><span class="line-key read" aria-hidden="true"></span>读取</dt><dd>数据 → 读取方</dd></div>
               <div><dt><span class="line-key write" aria-hidden="true"></span>写入</dt><dd>写入方 → 数据</dd></div>
               <div><dt><span class="line-key dynamic" aria-hidden="true"></span>调用候选</dt><dd>动态模式中的可能调用</dd></div>
+              <div id="legend-lineage" hidden><dt><span class="line-key lineage" aria-hidden="true"></span>列血缘</dt><dd>来源列指向结果列或目标列</dd></div>
               <div id="legend-reference" hidden><dt><span class="line-key reference" aria-hidden="true"></span>引用</dt><dd>定义 → 引用方</dd></div>
               <div id="legend-request" hidden><dt><span class="line-key request" aria-hidden="true"></span>请求</dt><dd>处理方 → 请求方，虚线为候选</dd></div>
               <div id="legend-framework" hidden><dt><span class="line-key framework" aria-hidden="true"></span>框架</dt><dd>组件、事件或路由的定义 → 使用方</dd></div>

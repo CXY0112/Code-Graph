@@ -1,6 +1,6 @@
 """Combine language indexes into the shared workbench snapshot."""
 
-from . import cpp, frontend, http_routes
+from . import cpp, database, frontend, http_routes
 from .analysis import ProjectIndex
 from .indexer import aggregate_groups, discover, index_project
 
@@ -11,14 +11,14 @@ def index_workspace(root, *, frontend_scope=None):
         raise ValueError("请选择项目目录")
     paths, warnings = discover(root, cpp.EXTENSIONS, limit=cpp.MAX_FILES, language="C++")
     web = frontend.scan(root, frontend_scope)
-    if not paths and not web.nodes:
-        return index_project(root)
-
     native = cpp.scan(root, paths, warnings) if paths else cpp.CppIndex()
     python = index_project(root, bindings=native.bindings)
+    queries = database.scan(root, python)
+    if not paths and not web.nodes and not queries.nodes and not queries.analyzers and not queries.warnings:
+        return python
     base = python.graph
-    nodes = {node["id"]: node for node in base["nodes"]} | native.nodes | web.nodes
-    calls = [*base["calls"], *base.get("bridgeCalls", ()), *native.calls, *web.calls]
+    nodes = {node["id"]: node for node in base["nodes"]} | native.nodes | web.nodes | queries.nodes
+    calls = [*base["calls"], *base.get("bridgeCalls", ()), *native.calls, *web.calls, *queries.calls]
     imports = [*base["imports"], *native.includes, *web.imports]
     groups = {}
     for node in nodes.values():
@@ -36,15 +36,19 @@ def index_workspace(root, *, frontend_scope=None):
     if native.nodes:
         analyzers.append(clangd)
     analyzers.extend(web.analyzers)
+    analyzers.extend(queries.analyzers)
     graph = {"name": base["name"], "path": base["path"], "nodes": list(nodes.values()), "calls": calls,
              "imports": imports, "references": [*native.references, *web.references], "groups": list(groups.values()),
              "requests": http_routes.connect(python, web),
              "framework": web.framework,
-             "dataRelations": base["dataRelations"],
+             "dataRelations": [*base["dataRelations"], *queries.data],
+             "columnRelations": queries.columns,
              "groupEdges": aggregate_groups(nodes, calls, imports), "entries": [*base["entries"], *web.entries],
-             "unknown": base["unknown"], "warnings": list(dict.fromkeys([*base["warnings"], *warnings, *web.warnings]))}
-    primary = analyzers[0]
-    return ProjectIndex(graph, python.sources | native.sources | web.sources, language=primary["language"], analyzer=primary["id"],
+             "unknown": base["unknown"],
+             "warnings": list(dict.fromkeys([*base["warnings"], *warnings, *web.warnings, *queries.warnings]))}
+    primary = next(iter(analyzers), python.analyzer)
+    return ProjectIndex(graph, python.sources | native.sources | web.sources | queries.sources,
+                        language=primary["language"], analyzer=primary["id"],
                         analyzer_version=primary.get("version"), analyzers=analyzers,
                         method_candidates=python.method_candidates if python.sources else None,
                         candidate_calls=python.candidate_calls, python_sources=python.python_sources)

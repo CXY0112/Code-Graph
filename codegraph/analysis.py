@@ -84,13 +84,16 @@ class ProjectIndex:
                 self.functions_by_file[node["file"]].append(node)
         self.incoming = defaultdict(list)
         self.outgoing = defaultdict(list)
+        self.query_lineage = defaultdict(list)
         for kind, key in (("call", "calls"), ("import", "imports"), ("reference", "references"), ("request", "requests")):
             for site in graph.get(key, ()):
                 self.outgoing[site["source"]].append((kind, site))
                 self.incoming[site["target"]].append((kind, site))
-        for site in (*graph.get("dataRelations", ()), *graph.get("framework", ())):
+        for site in (*graph.get("dataRelations", ()), *graph.get("columnRelations", ()), *graph.get("framework", ())):
             self.outgoing[site["source"]].append((site["kind"], site))
             self.incoming[site["target"]].append((site["kind"], site))
+            if site["kind"] == "lineage":
+                self.query_lineage[site["evidenceNode"]].append(site)
 
     def candidates(self, *, refined=True):
         with self._candidate_lock:

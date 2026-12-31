@@ -51,7 +51,7 @@ class AgentQuery:
         return {"analyzer": self.index.analyzer, "analyzers": graph["analyzers"],
                 "root": self.reference(self.index.nodes[ROOT]),
                 "counts": {name: len(graph[name]) for name in
-                           ("nodes", "folders", "calls", "imports", "references", "requests", "framework", "dataRelations")
+                           ("nodes", "folders", "calls", "imports", "references", "requests", "framework", "dataRelations", "columnRelations")
                            if name in graph},
                 "entries": [{**entry, "reference": self.reference(self.index.nodes[entry["id"]])}
                             for entry in graph["entries"][:40]],
@@ -92,6 +92,12 @@ class AgentQuery:
                   "analyzer": site.get("analyzer", self.index.analyzer["id"]), "evidence": evidence}
         if "refinement" in site:
             result["refinement"] = site["refinement"]
+        query = self.index.nodes[site["target"]]
+        if kind == "call" and query["kind"] == "query":
+            result["query"] = {"dialect": query["dialect"], "evidence": self.evidence_at(query, query)}
+            if model := query.get("ormModel"):
+                definition = self.index.nodes[model]
+                result["query"].update(orm=query["orm"], model=self.evidence(definition, definition["line"]))
         if binding := site.get("bridge"):
             result["bridge"] = {"kind": binding["kind"], "export": binding["export"],
                                 "evidence": {**self.evidence(self.index.nodes[binding["node"]], binding["line"]),
@@ -112,11 +118,16 @@ class AgentQuery:
         direction = self.value("direction", "both")
         kind = self.value("kind", "all")
         if (direction not in {"both", "dependencies", "dependents"}
-                or kind not in {"all", "call", "import", "reference", "request", "render", "event", "route", "read", "write"}):
+                or kind not in {"all", "call", "import", "reference", "request", "render", "event", "route", "read", "write",
+                                "column-read", "column-write", "lineage"}):
             raise QueryError(400, "direction 或 kind 无效")
         analyzer = self.value("analyzer")
         depth = self.number("depth", 1, 5)
         limit = self.number("limit", 40, 200)
+        if kind == "lineage" and node["kind"] == "query":
+            sites = [site for site in self.index.query_lineage[node["id"]]
+                     if not analyzer or site["analyzer"] == analyzer]
+            return self.neighborhood(node, [self.edge(kind, site, 1) for site in sites[:limit]], len(sites) > limit)
         lookups = []
         if direction != "dependents":
             lookups.append((self.index.outgoing, "target"))

@@ -183,3 +183,35 @@ test("page routes and JSX component relations form an independent canvas layer",
   assert.ok(chart.edges.some((edge) => edge.framework === 1 && edge.source === route.id && edge.target === main));
   assert.deepEqual(fileView(tree, snapshot, demo, { framework: false }).edges, []);
 });
+
+test("a Python file shows its external SQL query and the table read by that query", () => {
+  const sql = { ...file("f:native/read.sql", "d:native"), language: "sql" };
+  const query = { ...fn("q:lookup", sql.id), kind: "query", language: "sql" };
+  const table = { ...fn("data:orders", sql.id), kind: "data", language: "sql" };
+  const snapshot = { ...graph, nodes: [...graph.nodes, sql, query, table],
+    calls: [{ source: main, target: query.id }],
+    dataRelations: [{ kind: "read", source: query.id, target: table.id, evidenceNode: query.id }] };
+  const tree = hierarchy(snapshot);
+  const chart = fileView(tree, snapshot, demo, { calls: true, data: true });
+  assert.deepEqual(chart.blocks.find((block) => block.id === sql.id).members, [query.id, table.id]);
+  assert.ok(chart.edges.some(({ source, target, read }) => source === query.id && target === table.id && read === 1));
+  assert.ok(!fileView(tree, snapshot, demo, { calls: true, data: false }).nodes.includes(table));
+});
+
+test("column lineage is shown separately and candidate query cards require dynamic mode", () => {
+  const query = { ...fn("q:compute", demo), kind: "query" };
+  const tentative = { ...fn("q:candidate", demo), kind: "query", dynamic: true };
+  const input = { ...fn("data:amount", demo), kind: "data" };
+  const output = { ...fn("data:total", demo), kind: "data" };
+  const snapshot = { ...graph, nodes: [...graph.nodes, query, tentative, input, output],
+    columnRelations: [{ kind: "lineage", source: output.id, target: input.id, evidenceNode: query.id }] };
+  const tree = hierarchy(snapshot);
+  const staticView = fileView(tree, snapshot, demo, { columns: true });
+  assert.ok(staticView.nodes.includes(input));
+  assert.ok(staticView.nodes.includes(output));
+  assert.ok(!staticView.nodes.includes(tentative));
+  assert.ok(staticView.edges.some((edge) => edge.lineage === 1));
+  const dynamicView = fileView(tree, snapshot, demo, { dynamic: true });
+  assert.ok(dynamicView.nodes.includes(tentative));
+  assert.ok(!dynamicView.nodes.includes(output));
+});

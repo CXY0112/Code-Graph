@@ -19,10 +19,16 @@ export function element(tag, className, value) {
   return node;
 }
 
-export function kindIcon(kind, language) {
-  const extensions = { cpp: "C++", python: "py", typescript: "TS", javascript: "JS" };
-  const labels = { folder: "▦", file: extensions[language], class: "C", function: "ƒ", data: "D", type: "T", variable: "v", route: "↗" };
-  const icon = element("span", `kind ${kind}`, labels[kind]);
+export const COLUMN_DISPLAY = {
+  "sql-column": { label: "表字段", icon: "表" },
+  "sql-result-column": { label: "查询结果列", icon: "↳" },
+};
+
+export function kindIcon(kind, language, subtype) {
+  const extensions = { cpp: "C++", python: "py", typescript: "TS", javascript: "JS", sql: "SQL", cypher: "CY" };
+  const labels = { folder: "▦", file: extensions[language], class: "C", function: "ƒ", data: "D", type: "T", variable: "v", route: "↗", query: "Q" };
+  const column = COLUMN_DISPLAY[subtype];
+  const icon = element("span", `kind ${kind}${column ? ` ${subtype}` : ""}`, column?.icon ?? labels[kind]);
   icon.setAttribute("aria-hidden", "true");
   return icon;
 }
@@ -636,7 +642,8 @@ export class Canvas {
     for (const [kind, color] of [["call", "var(--edge-call)"], ["import", "var(--edge-import)"],
       ["active", "var(--accent)"], ["muted", "#333d4b"], ["dynamic", "var(--edge-dynamic)"], ["dynamic-muted", "#9c763c"],
       ["read", "var(--edge-read)"], ["write", "var(--edge-write)"], ["reference", "var(--edge-reference)"],
-      ["request", "var(--edge-request)"], ["request-candidate", "var(--edge-request)"], ["framework", "var(--edge-framework)"]]) {
+      ["request", "var(--edge-request)"], ["request-candidate", "var(--edge-request)"], ["framework", "var(--edge-framework)"],
+      ["lineage", "var(--edge-lineage)"]]) {
       const marker = svg("marker", { id: `arrow-${kind}`, markerWidth: 7, markerHeight: 7,
         markerUnits: "userSpaceOnUse", refX: 5, refY: 3, orient: "auto", viewBox: "0 0 6 6" });
       marker.append(svg("path", { fill: color, d: "M 0 0 L 6 3 L 0 6 Z" }));
@@ -646,9 +653,10 @@ export class Canvas {
     this.wireBase = svg("g", {});
     this.wireActive = svg("g", {});
     wires.append(this.wireBase, this.wireActive);
-    this.lines = shownEdges.map(({ source: consumer, target: provider, calls, dynamic, anchors, read, write, references, requests, framework }) => {
+    this.lines = shownEdges.map(({ source: consumer, target: provider, calls, dynamic, anchors, read, write, references, requests, framework,
+      lineage, "column-read": columnRead, "column-write": columnWrite }) => {
       const kind = requests ? (dynamic ? "request-candidate" : "request")
-        : framework ? "framework" : dynamic ? "dynamic" : read ? "read" : write ? "write"
+        : framework ? "framework" : dynamic ? "dynamic" : lineage ? "lineage" : read || columnRead ? "read" : write || columnWrite ? "write"
           : references ? "reference" : calls ? "call" : "import";
       const path = svg("path", { class: `wire ${kind}`, "marker-end": `url(#arrow-${kind})` });
       this.wireBase.append(path);
@@ -661,6 +669,8 @@ export class Canvas {
       const button = element("button", "graph-node");
       button.classList.toggle("data-node", node.kind === "data");
       button.classList.toggle("temporarily-hidden", marked.has(node.id));
+      const column = COLUMN_DISPLAY[node.subtype];
+      if (column) button.classList.add(node.subtype);
       const block = this.blocks.get(node.id);
       if (block) {
         button.classList.add("block-title");
@@ -673,13 +683,14 @@ export class Canvas {
       this.cards.set(node.id, button);
       button.title = node.path || node.qualified || node.name;
       if (node.kind === "function") button.title = node.qualified;
+      if (column) button.title = `${column.label} · ${node.qualified || node.name}`;
       if (marked.has(node.id)) button.title += " · 已隐藏";
       if (block) {
         const type = node.kind === "folder" ? "文件夹" : "文件";
         const detail = `${block.external ? "外部" : ""}${type} · ${block.members.length} 个节点`;
         button.append(element("strong", "", node.name), element("small", "", detail));
       } else {
-        button.append(kindIcon(node.kind, node.language), element("strong", "", node.name), element("small", "", subtitle(node)));
+        button.append(kindIcon(node.kind, node.language, node.subtype), element("strong", "", node.name), element("small", "", subtitle(node)));
       }
       button.addEventListener("click", () => this.onSelect(node.id));
       world.append(button);
@@ -720,7 +731,7 @@ export class Canvas {
       const targetLayer = active ? this.wireActive : this.wireBase;
       if (path.parentNode !== targetLayer) targetLayer.append(path);
       const marker = kind === "dynamic" ? (id && !active ? "dynamic-muted" : kind)
-        : ["read", "write", "reference", "request", "request-candidate", "framework"].includes(kind) ? (id && !active ? "muted" : kind)
+        : ["read", "write", "reference", "request", "request-candidate", "framework", "lineage"].includes(kind) ? (id && !active ? "muted" : kind)
         : active ? "active" : id ? "muted" : kind;
       path.setAttribute("marker-end", `url(#arrow-${marker})`);
     }

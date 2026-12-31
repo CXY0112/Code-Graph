@@ -1,4 +1,4 @@
-import { Canvas, Minimap, element, kindIcon } from "./graph.js";
+import { Canvas, COLUMN_DISPLAY, Minimap, element, kindIcon } from "./graph.js";
 import { ROOT, hierarchy, overview, directory, fileView, connectedChart, hiddenContents, edgeIsVisible, omitHidden,
   dependencies, fileMember, frontendNode } from "./views.js";
 
@@ -31,6 +31,10 @@ function appendTo(map, key, value) {
   map.get(key).push(value);
 }
 
+function allowed(item) {
+  return state.dynamic || !item.dynamic;
+}
+
 function ingest(graph, keepSelection = false) {
   const previous = keepSelection ? state.nodes.get(state.selected) : null;
   state.graph = graph;
@@ -50,6 +54,7 @@ function ingest(graph, keepSelection = false) {
   state.requests = new Map();
   state.framework = new Map();
   state.dataRelations = new Map();
+  state.columnRelations = new Map();
   state.history = [];
   canvas.layouts.clear();
   for (const edge of graph.calls) {
@@ -72,8 +77,12 @@ function ingest(graph, keepSelection = false) {
     appendTo(state.dataRelations, edge.source, edge);
     appendTo(state.dataRelations, edge.target, edge);
   }
-  const labels = { python: "Python", cpp: "C++", javascript: "JS", typescript: "TS" };
-  const languages = graph.analyzers.map((item) => labels[item.language] || item.language);
+  for (const edge of graph.columnRelations || []) {
+    appendTo(state.columnRelations, edge.source, edge);
+    appendTo(state.columnRelations, edge.target, edge);
+  }
+  const labels = { python: "Python", cpp: "C++", javascript: "JS", typescript: "TS", sql: "SQL", cypher: "Cypher" };
+  const languages = [...new Set(graph.analyzers.map((item) => labels[item.language] || item.language))];
   $("sidebar-status").textContent = `本地 ${languages.join(" / ")} 分析`;
   $("show-references").closest("label").hidden = !graph.references?.length;
   $("show-requests").closest("label").hidden = !graph.requests?.length;
@@ -81,6 +90,7 @@ function ingest(graph, keepSelection = false) {
   $("legend-reference").hidden = !graph.references?.length;
   $("legend-request").hidden = !graph.requests?.length;
   $("legend-framework").hidden = !graph.framework?.length;
+  $("legend-lineage").hidden = !graph.columnRelations?.some((edge) => edge.kind === "lineage");
   if (!keepSelection) {
     state.selected = "";
     state.expanded.clear();
@@ -161,7 +171,7 @@ function treeRow(node, depth, searchResult = false) {
   const row = element("div", "tree-row");
   row.style.paddingLeft = `${8 + depth * 13}px`;
   row.classList.toggle("active", state.selected === node.id);
-  const children = state.children.get(node.id) || [];
+  const children = (state.children.get(node.id) || []).filter(allowed);
   const open = state.expanded.has(node.id);
   if (children.length && !searchResult) {
     const toggle = action(open ? "⌄" : "›", () => {
@@ -183,7 +193,7 @@ function treeRow(node, depth, searchResult = false) {
   button.dataset.focus = node.id;
   button.title = node.qualified || node.name;
   if (state.selected === node.id) button.setAttribute("aria-current", "true");
-  button.append(kindIcon(node.kind, node.language), element("span", "name", searchResult ? node.qualified : node.name));
+  button.append(kindIcon(node.kind, node.language, node.subtype), element("span", "name", searchResult ? node.qualified : node.name));
   if (node.kind === "folder") button.append(element("span", "count", node.fileCount));
   row.append(button);
   return row;
@@ -195,7 +205,7 @@ function renderTree() {
   const term = $("search").value.trim().toLocaleLowerCase();
   const fragment = document.createDocumentFragment();
   if (term) {
-    const matches = [...state.nodes.values()].filter((node) => node.id !== ROOT &&
+    const matches = [...state.nodes.values()].filter((node) => node.id !== ROOT && allowed(node) &&
       [node.name, node.path, node.qualified].some((part) => part?.toLocaleLowerCase().includes(term)));
     matches.sort((a, b) => Number(b.name.toLocaleLowerCase() === term) - Number(a.name.toLocaleLowerCase() === term));
     fragment.append(element("p", "tree-caption", `搜索结果 · ${matches.length}`));
@@ -207,7 +217,7 @@ function renderTree() {
     function branch(node, depth) {
       fragment.append(treeRow(node, depth));
       if (!state.expanded.has(node.id)) return;
-      for (const child of state.children.get(node.id) || []) branch(child, depth + 1);
+      for (const child of (state.children.get(node.id) || []).filter(allowed)) branch(child, depth + 1);
     }
     for (const node of state.children.get(ROOT) || []) branch(node, 0);
   }
@@ -220,7 +230,8 @@ function traceGraph(anchor, depth, graph, filters) {
   const incoming = new Map();
   const traceEdges = dependencies(graph, { ...filters, imports: false })
     .flatMap(([kind, sites]) => sites.map((edge) => ({ ...edge, kind })));
-  for (const edge of [...traceEdges, ...(filters.data ? graph.dataRelations || [] : [])]) {
+  for (const edge of [...traceEdges, ...(filters.data ? graph.dataRelations || [] : []),
+    ...(filters.columns ? graph.columnRelations || [] : [])]) {
     appendTo(outgoing, edge.source, edge);
     appendTo(incoming, edge.target, edge);
   }
@@ -464,15 +475,17 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
   $("overview").setAttribute("aria-pressed", String(view.mode === "overview"));
   $("trace").setAttribute("aria-pressed", String(isTrace));
   $("show-imports").closest("label").hidden = isTrace || isFile;
+  $("show-columns").closest("label").hidden = !(isTrace || isFile) || !graph.columnRelations?.length;
   $("depth-control").hidden = !isTrace;
   const context = { overview: "总览图", directory: "子目录图", file: "文件视图", trace: "调用关系" }[view.mode];
   $("graph-context").textContent = anchor ? `${context} · ${anchor.name}` : context;
   $("graph-context").title = anchor?.qualified || anchor?.name || context;
   const filters = { calls: $("show-calls").checked, imports: $("show-imports").checked, data: $("show-data").checked,
+    columns: $("show-columns").checked, dynamic: state.dynamic,
     references: $("show-references").checked, requests: $("show-requests").checked, framework: $("show-framework").checked };
-  const display = { ...graph, calls: state.dynamic && state.candidates?.length
-    ? [...graph.calls, ...state.candidates] : graph.calls,
-    requests: (graph.requests || []).filter((edge) => state.dynamic || !edge.dynamic) };
+  const display = { ...graph, calls: state.dynamic ? [...graph.calls, ...(state.candidates || [])] : graph.calls.filter(allowed),
+    requests: (graph.requests || []).filter(allowed), dataRelations: (graph.dataRelations || []).filter(allowed),
+    columnRelations: (graph.columnRelations || []).filter(allowed) };
   function buildChart(snapshot) {
     if (isTrace) return traceGraph(view.anchor, Number($("depth").value), snapshot, filters);
     if (view.mode === "directory") return directory(state.index, snapshot, view.anchor, filters);
@@ -490,7 +503,7 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
   }
   const focusedNode = state.nodes.get(view.focus?.id);
   state.chartNodes = new Set(chart.nodes.map(({ id }) => id));
-  if (focusedNode && !chart.nodes.some(({ id }) => id === focusedNode.id)) chart.nodes.push(focusedNode);
+  if (focusedNode && allowed(focusedNode) && !chart.nodes.some(({ id }) => id === focusedNode.id)) chart.nodes.push(focusedNode);
   let eligible = chart;
   if (suppressed.size && !isTrace && !isFile) {
     // Reproject relations when an endpoint is grouped into another card.
@@ -498,7 +511,7 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
     const projected = buildChart({ ...display, calls: visibleEdges(display.calls), imports: visibleEdges(display.imports),
       references: visibleEdges(display.references || []), requests: visibleEdges(display.requests),
       framework: visibleEdges(display.framework || []),
-      dataRelations: visibleEdges(display.dataRelations || []) });
+      dataRelations: visibleEdges(display.dataRelations || []), columnRelations: visibleEdges(display.columnRelations) });
     eligible = { ...chart, edges: projected.edges };
   }
   eligible = omitHidden(eligible, suppressed);
@@ -545,8 +558,15 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
     keepCamera,
     reset,
     restoreCamera,
-    subtitle: (item) => item.kind === "folder" ? plural(item.fileCount, "个源码文件")
-      : item.kind === "file" ? item.path : `${item.path.split("/").at(-1)}:${item.line}`,
+    subtitle: (item) => {
+      if (item.kind === "folder") return plural(item.fileCount, "个源码文件");
+      if (item.kind === "file") return item.path;
+      const location = `${item.path.split("/").at(-1)}:${item.line}`;
+      const column = COLUMN_DISPLAY[item.subtype];
+      if (!column) return location;
+      const table = item.subtype === "sql-column" ? state.nodes.get(item.parent) : null;
+      return `${column.label} · ${table?.subtype === "sql-table" ? table.name : location}`;
+    },
   });
   renderCanvasSelection();
 }
@@ -601,10 +621,11 @@ function readOverview(container) {
 }
 
 function selectionHeading(node) {
-  const names = { folder: "文件夹", file: "文件", function: "函数", class: "类", type: "类型", variable: "变量", data: "数据", route: "页面路由" };
+  const names = { folder: "文件夹", file: "文件", function: "函数", class: "类", type: "类型", variable: "变量", data: "数据", route: "页面路由", query: "查询" };
   const roles = { page: "页面组件", component: "组件", layout: "布局组件", handler: "路由处理函数" };
   const heading = element("h2", "");
-  heading.append(element("span", "selection-type", `${roles[node.frameworkRole] || names[node.kind]}·`), node.name);
+  const type = COLUMN_DISPLAY[node.subtype]?.label ?? (roles[node.frameworkRole] || names[node.kind]);
+  heading.append(element("span", "selection-type", `${type}·`), node.name);
   return heading;
 }
 
@@ -638,7 +659,7 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
     const caller = state.nodes.get(edge.evidenceNode || edge.source);
     const row = element("div", "call-item");
     const origin = edge.bridge ? " · 跨语言 · pybind11" : edge.refinement ? " · JARVIS 精查"
-      : edge.dynamic && edge.analyzer === "pycg" ? " · PyCG" : "";
+      : edge.dynamic && edge.analyzer === "pycg" ? " · PyCG" : edge.dynamic ? " · 候选" : "";
     const detail = edge.route || ["render", "event", "route"].includes(edge.kind)
       ? ` · ${edge.label}${edge.dynamic ? " · 候选" : ""}` : "";
     linkItem(row, other.qualified, `${caller.path}:${edge.line}${origin}${detail}`, other.id);
@@ -646,6 +667,11 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
     evidence.setAttribute("aria-label", `查看${evidenceLabel} ${caller.path}:${edge.line}`);
     const actions = element("div", "call-actions");
     actions.append(evidence);
+    const query = state.nodes.get(edge.target);
+    if (query?.kind === "query" && edge.label === "执行查询") {
+      actions.append(action("查询源码", () => openEvidence(query.id, query.line)));
+      if (query.ormModel) actions.append(action("模型定义", () => openEvidence(query.ormModel)));
+    }
     if (edge.bridge) {
       actions.append(action("绑定点", () => openEvidence(edge.bridge.node, edge.bridge.line)));
     }
@@ -665,13 +691,23 @@ function showCalls(container, title, edges, direction, evidenceLabel = "调用�
 }
 
 function codeDetails(container, node) {
-  container.append(selectionHeading(node),
-    element("p", "position", `${node.path}:${node.line}`));
+  container.append(selectionHeading(node));
+  if (node.subtype === "sql-column") container.append(element("p", "position", node.qualified));
+  container.append(element("p", "position", `${node.path}:${node.line}`));
   if (node.signature) container.append(element("code", "signature", node.signature));
+  if (node.dialect) {
+    const dialects = { sqlite: "SQLite", mysql: "MySQL", cypher: "Neo4j / Cypher", generic: "通用 SQL" };
+    container.append(element("p", "", [dialects[node.dialect], node.database].filter(Boolean).join(" · ")));
+  }
+  if (node.dynamic) container.append(element("p", "", "候选关系 · 含运行时条件或需确认的映射"));
+  if (node.ormModel) {
+    const title = node.orm === "django" ? "Django 模型定义" : "SQLAlchemy 模型定义";
+    container.append(action(title, () => openEvidence(node.ormModel)));
+  }
   if (node.doc) container.append(element("p", "", node.doc));
   if (node.error) container.append(element("p", "", node.error));
   showRefinement(container, node);
-  const relations = state.dataRelations.get(node.id) || [];
+  const relations = (state.dataRelations.get(node.id) || []).filter(allowed);
   for (const [kind, noun] of [["write", "写入"], ["read", "读取"]]) {
     const sites = relations.filter((edge) => edge.kind === kind);
     if (sites.length) {
@@ -681,22 +717,45 @@ function codeDetails(container, node) {
       showCalls(container, label, sites, neighbor, `${noun}点`);
     }
   }
+  const columns = (state.columnRelations.get(node.id) || []).filter(allowed);
+  if (columns.length) {
+    for (const [kind, title, direction] of [["column-read", "读取的列", "target"], ["column-write", "写入或输出的列", "source"]]) {
+      const sites = columns.filter((edge) => edge.kind === kind);
+      if (sites.length) showCalls(container, node.kind === "query" ? title : "查询引用", sites,
+        node.kind === "query" ? direction : direction === "source" ? "target" : "source", "查询证据");
+    }
+    const lineage = columns.filter((edge) => edge.kind === "lineage");
+    const upstream = lineage.filter((edge) => edge.source === node.id);
+    const downstream = lineage.filter((edge) => edge.target === node.id);
+    if (upstream.length) showCalls(container, "上游列", upstream, "target", "血缘证据");
+    if (downstream.length) showCalls(container, "下游列", downstream, "source", "血缘证据");
+    container.append(action("查看列血缘", () => {
+      $("show-columns").checked = true;
+      navigate("trace", node.id);
+    }));
+  }
   if (node.kind === "data") {
-    const labels = { constant: "常量", variable: "共享变量", field: "数据字段", "file-resource": "文件资源" };
-    container.append(element("p", "", labels[node.subtype] || node.subtype),
-      action("查看数据路径", () => navigate("trace", node.id)));
+    const labels = { constant: "常量", variable: "共享变量", field: "数据字段", "file-resource": "文件资源",
+      "sql-table": "数据表或视图", "neo4j-label": "Neo4j 节点标签", "neo4j-relationship": "Neo4j 关系类型" };
+    if (!COLUMN_DISPLAY[node.subtype]) container.append(element("p", "", labels[node.subtype] || node.subtype));
+    container.append(action("查看数据路径", () => navigate("trace", node.id)));
+    const members = (state.children.get(node.id) || []).filter(allowed);
+    if (members.length) {
+      const block = section(container, `数据列 · ${members.length}`);
+      for (const member of members) linkItem(block, member.name, member.qualified, member.id);
+    }
     return;
   }
   if (state.view.mode !== "trace" || state.view.anchor !== node.id) {
     container.append(action("查看调用路径", () => navigate("trace", node.id)));
   }
-  const children = state.children.get(node.id) || [];
+  const children = (state.children.get(node.id) || []).filter(allowed);
   if (children.length) {
     const block = section(container, `内部定义 · ${children.length}`);
     for (const child of children) linkItem(block, child.name, `${child.path}:${child.line}`, child.id);
   }
-  showCalls(container, "调用者", state.incoming.get(node.id) || [], "source");
-  showCalls(container, "调用的定义", state.outgoing.get(node.id) || [], "target");
+  showCalls(container, "调用者", (state.incoming.get(node.id) || []).filter(allowed), "source");
+  showCalls(container, "调用的定义", (state.outgoing.get(node.id) || []).filter(allowed), "target");
   const refs = state.references.get(node.id) || [];
   if (refs.length) showCalls(container, "其他引用", refs, "source", "引用点");
   const used = state.usedReferences.get(node.id) || [];
@@ -771,7 +830,7 @@ async function readSource(container, node, token) {
       const count = element("span", "number", number);
       count.setAttribute("aria-hidden", "true");
       const content = element("code");
-      decorateCode(line, content, node.language);
+      decorateCode(line, content, state.nodes.get(node.file)?.language || node.language);
       row.append(count, content);
       listing.append(row);
     }
@@ -852,6 +911,7 @@ async function openReference() {
       ingest(fresh, true);
     }
     if (state.graph.project.revision !== project.revision || location.hash !== hash) return;
+    if (node.dynamic && !state.dynamic) setAnalysisMode(true);
     selectNode(node.id);
     if (!state.visible.has(node.id) && node.id !== ROOT) {
       if (node.kind === "function") navigate("file", node.file);
@@ -1041,12 +1101,18 @@ $("view-up").addEventListener("click", goUp);
 $("view-related").addEventListener("click", toggleFocus);
 $("view-hide").addEventListener("click", toggleHiddenSelection);
 $("dismiss-precision").addEventListener("click", () => { $("precision-notice").hidden = true; });
-$("analysis-mode").addEventListener("click", () => {
-  if (!state.graph) return;
-  state.dynamic = !state.dynamic;
+function setAnalysisMode(dynamic) {
+  state.dynamic = dynamic;
   $("analysis-mode").setAttribute("aria-pressed", String(state.dynamic));
   $("analysis-mode").textContent = state.dynamic ? "动态分析" : "静态分析";
-  if (!state.dynamic) $("precision-notice").hidden = true;
+  if (!state.dynamic) {
+    $("precision-notice").hidden = true;
+    if (state.nodes.get(state.selected)?.dynamic) state.selected = "";
+    const anchor = state.nodes.get(state.view.anchor);
+    if (anchor?.dynamic) state.view = { mode: "file", anchor: anchor.file };
+    if (state.nodes.get(state.view.focus?.id)?.dynamic) delete state.view.focus;
+  }
+  renderTree();
   renderCanvas(false, undefined, true);
   renderInspector();
   if (state.dynamic) {
@@ -1054,8 +1120,12 @@ $("analysis-mode").addEventListener("click", () => {
     const focused = state.nodes.get(state.view.focus?.id);
     if (focused) refineFocus(focused);
   }
+}
+
+$("analysis-mode").addEventListener("click", () => {
+  if (state.graph) setAnalysisMode(!state.dynamic);
 });
-for (const id of ["show-calls", "show-imports", "show-data", "depth", "show-references", "show-requests", "show-framework"]) {
+for (const id of ["show-calls", "show-imports", "show-data", "show-columns", "depth", "show-references", "show-requests", "show-framework"]) {
   $(id).addEventListener("change", () => { if (state.graph) renderCanvas(false); });
 }
 $("show-hidden").addEventListener("change", () => { if (state.graph) renderCanvas(false, undefined, true); });

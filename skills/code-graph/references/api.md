@@ -5,9 +5,9 @@
 | GET 路径 | 参数与结果 |
 | --- | --- |
 | `project` | 项目标识、版本、每种语言的分析器能力、摘要与入口引用 |
-| `search` | `q` 为搜索词，可指定 `kind` 为 `folder`、`file`、`class`、`function`、`type`、`variable`、`data` 或 `route`。`language` 可取 `python`、`cpp`、`javascript` 或 `typescript`。可用 `role` 查 `component`、`page`、`layout`、`handler` 或 `route`。`limit` 默认 20，上限 100。结果包含节点和引用。 |
+| `search` | `q` 为搜索词，可指定 `kind` 为 `folder`、`file`、`class`、`function`、`type`、`variable`、`data`、`query` 或 `route`。`language` 可取 `python`、`cpp`、`javascript`、`typescript`、`sql` 或 `cypher`。可用 `role` 查 `component`、`page`、`layout`、`handler` 或 `route`。`limit` 默认 20，上限 100。结果包含节点和引用。 |
 | `node` | `id` 为节点标识。返回定义、引用、直接子节点和未解析线索。`limit` 限制子节点和未解析线索各自的数量，默认 20，上限 100。`offset` 为子节点列表的起始序号，从 1 开始。 |
-| `relations` | `id` 为节点标识。`direction` 可取 `dependencies`、`dependents`、`both`，默认 `both`。`kind` 可取 `all`、`call`、`import`、`reference`、`request`、`read`、`write`、`route`、`render` 或 `event`。可用 `analyzer` 限定来源。`depth` 默认 1，上限 5。`limit` 默认 40，上限 200。 |
+| `relations` | `id` 为节点标识。`direction` 可取 `dependencies`、`dependents`、`both`，默认 `both`。`kind` 可取 `all`、`call`、`import`、`reference`、`request`、`read`、`write`、`route`、`render`、`event`、`column-read`、`column-write` 或 `lineage`。可用 `analyzer` 限定来源。`depth` 默认 1，上限 5。`limit` 默认 40，上限 200。 |
 | `source` | `id` 为节点标识，`line` 可指定源码行，默认从定义开始。返回源码窗口、行号范围和链接。 |
 | `dispatch` | `id` 为 Python 函数节点标识。返回该函数一跳范围内的调用候选。`limit` 默认 40，上限 200。 |
 | `candidates` | 当前版本的候选调用，可按 `offset` 分页，序号从 1 开始。`limit` 默认 500，上限 2,000。返回 `total` 和候选边。 |
@@ -25,3 +25,7 @@
 HTTP 请求边沿依赖方向从后端处理方指向前端请求方。用 `kind=request` 查询。`evidence` 指向前端请求点，`route.method` 和 `route.path` 是匹配依据，`route.evidence` 指向 Next.js 或 Python 路由。经封装匹配时，`transport` 提供封装里的 `fetch` 证据。可用时，`routing[]` 提供 Next.js 代理规则和 FastAPI 挂载证据。未确定的运行时分支和多个匹配保留为 `candidate`。
 
 「复制引用」生成的 JSON 可直接作为 agent 上下文，`reference.open` 是返回画布的链接。图谱刷新后，旧引用可以重新定位到定义。此前的调用行应使用新图谱重新查询，再附上更新后的证据链接。
+
+查询执行关系通过 `kind=call` 返回。`evidence` 指向调用点，`query.dialect` 记录 SQL 方言或 Cypher，`query.evidence` 指向查询语句。对查询或资源节点使用 `kind=read` 或 `kind=write` 可检查表、视图、Neo4j 标签和关系类型的读写证据。资源节点的 `namespace` 可区分作用域不同的同名资源。
+
+ORM 执行边还提供 `query.orm` 和 `query.model`，后者可跳到模型定义。`kind=column-read` 和 `kind=column-write` 查询列访问。`kind=lineage` 从来源列指向结果列或目标列。对查询节点使用 `kind=lineage`，可直接获得该查询建立的列血缘。动态拼接 SQL 的执行与数据关系沿用 `status=candidate`，核对源码后再用于诊断。
