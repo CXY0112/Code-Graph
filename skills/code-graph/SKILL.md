@@ -5,7 +5,11 @@ description: 查询正在运行的本地 Code Graph 工作台，根据节点引�
 
 # Code Graph
 
-使用用户提供的节点引用中的 `api` 地址。若用户只指定工作台，先查询 `/api/v1/project` 确认当前项目。工作台须运行在本机回环地址。
+优先使用已配置的 Code Graph MCP。用 `get_project` 确认项目和覆盖范围，用 `search_symbols` 定位符号，用 `analyze_scope` 分析已知的入口文件或目录。用户说「这个节点」或「当前选中项」时，用 `get_canvas_selection` 读取联动画布。多个标签页开启时，先确认目标标签页，再用其 `view` 获取完整引用。也可使用用户复制的完整节点引用。以引用调用 `get_relations` 和 `read_source`。关系查询覆盖当前范围。用户明确要求在画布展示时，调用 `show_in_workbench`，可从引用自动识别原标签页。工具返回的 `open` 链接可作为证据。
+
+展示结果已送达联动画布时，沿用原标签页。需要打开证据链接时，优先使用 Harness 的内置浏览器面板。例如在 Codex 中，将 `show_in_workbench` 返回的 `open` 链接打开在右侧。外部浏览器也可打开同一个链接。`sourceOpen` 用于直接跳到源代码。
+
+通过 HTTP 接口查询时，使用用户提供的节点引用中的本机 `api` 地址。若用户只指定工作台，先查询 `/api/v1/project` 确认当前项目。工作台须运行在本机回环地址。
 
 1. 用 `resolve` 核对复制的引用，或用 `search` 在指定项目中定位符号。后续查询使用返回的项目 ID、图谱版本和节点 ID。
    如果 `scope` 表明目标文件尚未进入当前分析范围，先调用 `POST /api/v1/analyze` 分析该范围，再用新图谱版本查询关系。

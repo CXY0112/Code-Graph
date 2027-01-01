@@ -50,10 +50,11 @@ def run(sources, *, timeout=TIMEOUT):
         manifest = scratch / "arguments.json"
         manifest.write_text(json.dumps(["--package", ".", "-o", str(document),
                                         *(f"./{path}" for path in originals)]), encoding="utf-8")
-        # Isolated mode keeps the analyzed project off Python's module search path.
+        # Keep the analyzed project off Python's import path and the worker off MCP's stdin.
         subprocess.run([sys.executable, "-I", "-B", "-c", RUNNER,
                         str(engine.locate_file("").resolve()), str(manifest)], cwd=mirror,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout, check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       timeout=timeout, check=True,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(document.read_text(encoding="utf-8")), originals
 

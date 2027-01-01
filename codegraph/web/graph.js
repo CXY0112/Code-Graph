@@ -286,7 +286,7 @@ function placePorts(positions, edges) {
     const gap = entries.length > 1 ? Math.min(PORT_GAP, (span - 18) / (entries.length - 1)) : 0;
     for (const [index, entry] of entries.entries()) {
       const offset = (index - (entries.length - 1) / 2) * gap;
-      const arrowGap = entry.incoming ? 3 : 0;
+      const arrowGap = entry.incoming ? 2.5 : 0;
       entry.x = entry.node.x + CARD_WIDTH * (1 + nx) / 2 + Math.abs(ny) * offset + nx * arrowGap;
       entry.y = entry.node.y + CARD_HEIGHT * (1 + ny) / 2 + Math.abs(nx) * offset + ny * arrowGap;
     }
@@ -424,10 +424,17 @@ function geometry(start, end, boxes, index) {
     const right = Math.max(start.x, end.x);
     const cards = boxes.filter((box) => box.node !== start.node && box.node !== end.node
       && box.left < right && box.right > left);
-    const { points, segments } = detour(start, end, cards, index);
+    const lead = Math.min(12, (right - left) / 4);
+    const approach = { x: end.x + into[0] * lead, y: end.y };
+    const { points, segments } = detour(start, approach, cards, index);
     const d = segments.map(({ first, second, end }) =>
       `C ${first.x} ${first.y}, ${second.x} ${second.y}, ${end.x} ${end.y}`).join(" ");
-    return { d: `${begin} ${d}`, points };
+    const { second } = segments.at(-1);
+    const rise = (approach.y - second.y) * lead / (3 * Math.abs(approach.x - second.x));
+    const bend = Math.max(-lead / 2, Math.min(lead / 2, rise));
+    // Blend the last part of the detour into a normal at the receiving side.
+    const arrival = `C ${approach.x - into[0] * lead / 3} ${approach.y + bend}, ${end.x + into[0] * lead / 3} ${end.y}, ${end.x} ${end.y}`;
+    return { d: `${begin} ${d} ${arrival}`, points: [...points, end] };
   }
   const distance = Math.max(20, Math.min(90, Math.hypot(end.x - start.x, end.y - start.y) * .43));
   return { d: `${begin} ${segment(start, end, out, into, distance)}`, points: [start, end] };
@@ -605,7 +612,7 @@ export class Canvas {
   }
 
   render(baseNodes, baseEdges, { key, selected, ranks, blocks = [], added, subtitle, reset = false, restoreCamera,
-    keepCamera, shown, shownEdges, marked }) {
+    keepCamera, fit = false, shown, shownEdges, hiddenMarks, hiddenContents }) {
     const restoreFocus = this.stage.contains(document.activeElement) ? document.activeElement.dataset.id : "";
     const needsInitialFrame = reset || (!this.world && !keepCamera);
     this.finishDrag();
@@ -638,7 +645,7 @@ export class Canvas {
     for (const block of added.blocks) {
       if (!this.displayed.has(block.id)) continue;
       const surface = element("div", `graph-block${block.external ? " external" : ""}`);
-      surface.classList.toggle("temporarily-hidden", marked.has(block.id));
+      surface.classList.toggle("temporarily-hidden", hiddenMarks.has(block.id));
       surface.dataset.block = block.id;
       surface.setAttribute("aria-hidden", "true");
       const members = block.members.filter((id) => this.displayed.has(id));
@@ -653,9 +660,9 @@ export class Canvas {
       ["read", "var(--edge-read)"], ["write", "var(--edge-write)"], ["reference", "var(--edge-reference)"],
       ["request", "var(--edge-request)"], ["request-candidate", "var(--edge-request)"], ["framework", "var(--edge-framework)"],
       ["lineage", "var(--edge-lineage)"]]) {
-      const marker = svg("marker", { id: `arrow-${kind}`, markerWidth: 7, markerHeight: 7,
-        markerUnits: "userSpaceOnUse", refX: 5, refY: 3, orient: "auto", viewBox: "0 0 6 6" });
-      marker.append(svg("path", { fill: color, d: "M 0 0 L 6 3 L 0 6 Z" }));
+      const marker = svg("marker", { id: `arrow-${kind}`, markerWidth: 7, markerHeight: 4.5,
+        markerUnits: "userSpaceOnUse", refX: 7, refY: 2.25, orient: "auto", viewBox: "0 0 7 4.5" });
+      marker.append(svg("path", { fill: color, d: "M 0 0 L 7 2.25 L 0 4.5 Z" }));
       defs.append(marker);
     }
     wires.append(defs);
@@ -676,30 +683,42 @@ export class Canvas {
     let refocus = null;
     for (const node of shown) {
       const button = element("button", "graph-node");
+      const directlyHidden = hiddenMarks.has(node.id);
       button.classList.toggle("data-node", node.kind === "data");
-      button.classList.toggle("temporarily-hidden", marked.has(node.id));
+      button.classList.toggle("temporarily-hidden", directlyHidden);
       const column = COLUMN_DISPLAY[node.subtype];
       if (column) button.classList.add(node.subtype);
       const block = this.blocks.get(node.id);
+      const owner = this.blocks.get(this.owners.get(node.id));
+      button.classList.toggle("external-file", node.kind === "file" && Boolean(block?.external || owner?.external));
       if (block) {
         button.classList.add("block-title");
         button.classList.toggle("external", block.external);
       }
-      if (this.owners.has(node.id)) button.dataset.owner = this.owners.get(node.id);
+      if (owner) button.dataset.owner = owner.id;
       button.dataset.id = node.id;
       button.type = "button";
       this.placeCard(button, this.positions.get(node.id));
       this.cards.set(node.id, button);
       button.title = node.path || node.qualified || node.name;
+      if (node.kind === "file" && owner?.external) button.title = `外部文件 · ${button.title}`;
       if (node.kind === "function") button.title = node.qualified;
       if (column) button.title = `${column.label} · ${node.qualified || node.name}`;
-      if (marked.has(node.id)) button.title += " · 已隐藏";
+      if (directlyHidden) button.title += " · 已隐藏";
+      else if (hiddenContents.has(node.id)) button.title += " · 随所属块隐藏";
       if (block) {
         const type = node.kind === "folder" ? "文件夹" : "文件";
         const detail = `${block.external ? "外部" : ""}${type} · ${block.members.length} 个节点`;
         button.append(element("strong", "", node.name), element("small", "", detail));
       } else {
-        button.append(kindIcon(node.kind, node.subtype), element("strong", "", node.name), element("small", "", subtitle(node)));
+        const detail = subtitle(node);
+        button.append(kindIcon(node.kind, node.subtype), element("strong", "", node.name),
+          element("small", "", node.kind === "file" && owner?.external ? `外部文件 · ${detail}` : detail));
+      }
+      if (directlyHidden) {
+        const badge = element("span", "hidden-badge", "隐藏");
+        badge.setAttribute("aria-hidden", "true");
+        button.append(badge);
       }
       button.addEventListener("click", () => this.onSelect(node.id));
       world.append(button);
@@ -713,7 +732,8 @@ export class Canvas {
       this.fitted = restoreCamera.fitted;
       if (this.fitted) this.fit();
       else this.paint();
-    } else if (needsInitialFrame) this.frame(selected);
+    } else if (fit) this.fit();
+    else if (needsInitialFrame) this.frame(selected);
     else if (keepCamera) {
       if (added.placements.size || related.changed) this.fitted = false;
       this.paint();
@@ -723,14 +743,14 @@ export class Canvas {
     refocus?.focus({ preventScroll: true });
   }
 
-  select(id, anchor = id) {
+  select(id, anchor = id, highlightAll = false) {
     const related = new Set(this.blocks.get(id)?.members);
     const selected = new Set([id, ...related]);
     const owner = this.owners?.get(id);
     if (owner) related.add(owner);
     for (const block of this.blocks.values()) block.surface.classList.toggle("selected", block.id === id || block.id === owner);
     for (const { source, target, kind, path, anchors } of this.lines || []) {
-      const active = selected.has(source) || selected.has(target) || (anchors?.includes(anchor) ?? false);
+      const active = highlightAll || selected.has(source) || selected.has(target) || (anchors?.includes(anchor) ?? false);
       if (active) {
         related.add(source);
         related.add(target);

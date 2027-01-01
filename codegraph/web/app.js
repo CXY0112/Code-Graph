@@ -1,8 +1,11 @@
 import { Canvas, COLUMN_DISPLAY, Minimap, element, kindIcon, uiIcon } from "./graph.js";
-import { ROOT, hierarchy, overview, directory, fileView, connectedChart, hiddenContents, edgeIsVisible, omitHidden,
+import { ROOT, hierarchy, overview, directory, fileView, evidenceFilter, evidenceView, focusedChart, hiddenContents, edgeIsVisible, omitHidden,
   dependencies, fileMember, frontendNode } from "./views.js";
 
 const $ = (id) => document.getElementById(id);
+const edgeControls = ["calls", "imports", "data", "columns", "references", "requests", "framework"]
+  .map((name) => [name, $(`show-${name}`)]);
+const normalEdgeFilters = Object.fromEntries(edgeControls.map(([name, input]) => [name, input.checked]));
 const state = {
   graph: null, nodes: new Map(), children: new Map(), incoming: new Map(), outgoing: new Map(),
   expanded: new Set(), selected: "", view: { mode: "overview", anchor: "" }, history: [],
@@ -23,6 +26,7 @@ let openDialogVersion = 0;
 let pendingScope = null;
 let scopeTask = null;
 let scopeBusy = null;
+let agentConnection = null;
 
 function plural(count, suffix) { return `${count} ${suffix}`; }
 
@@ -49,6 +53,7 @@ function ingest(graph, keepSelection = false, scopeUpdate = false) {
   state.candidateRequest = null;
   state.refinements = new Map();
   if (!scopeUpdate) {
+    if (agentConnection) stopAgentLink();
     pendingScope = null;
     state.hiddenMarks.clear();
     $("show-hidden").checked = false;
@@ -106,7 +111,9 @@ function ingest(graph, keepSelection = false, scopeUpdate = false) {
     state.expanded.clear();
     $("search").value = "";
   }
-  if (state.view.anchor && !state.nodes.has(state.view.anchor) && state.nodes.has(state.view.file)) {
+  if (!scopeUpdate && state.view.mode === "agent") {
+    state.view = { mode: "overview", anchor: "" };
+  } else if (state.view.anchor && !state.nodes.has(state.view.anchor) && state.nodes.has(state.view.file)) {
     state.view = { mode: "file", anchor: state.view.file, file: state.view.file };
   } else if (!keepSelection || (state.view.anchor && !state.nodes.has(state.view.anchor))) {
     state.view = { mode: "overview", anchor: "" };
@@ -166,7 +173,7 @@ function updateScopeStatus() {
 
 function viewScopeAnchor() {
   const { mode, anchor, file } = state.view;
-  if (!anchor || mode === "overview" || anchor === ROOT) return "";
+  if (!anchor || mode === "overview" || mode === "agent" || anchor === ROOT) return "";
   if (mode === "directory") return anchor;
   const fileId = state.nodes.get(anchor)?.file || file || "";
   return state.nodes.get(fileId)?.generated ? "" : fileId;
@@ -505,26 +512,27 @@ function showRefinement(container, node) {
 }
 
 function toggleFocus() {
-  const node = state.nodes.get(state.selected);
   const current = state.view.focus;
-  if (current && (!node || current.id === node.id)) {
+  if (current) {
     delete state.view.focus;
     $("precision-notice").hidden = true;
     renderCanvas(false, { ...current.camera, fitted: false });
     renderInspector();
     return;
   }
-  if (!node) return;
-  if (state.graph.scope && state.view.mode === "overview" && node.kind === "folder") {
-    openStructure(node);
-  } else if (!state.chartNodes.has(node.id)) {
-    if (node.kind === "folder" && state.view.anchor !== node.id) openStructure(node);
-    else if (node.file && state.view.anchor !== node.file) openStructure(node);
-  }
-  state.view.focus = { id: node.id, camera: state.view.focus?.camera || canvas.snapshot() };
-  renderCanvas(false, undefined, true);
+  const node = state.nodes.get(state.selected);
+  if (!node || !state.visible.has(node.id)) return;
+  state.view.focus = { id: node.id, camera: canvas.snapshot() };
+  renderCanvas(true, undefined, false, true);
   renderInspector();
   if (state.dynamic && !scopeBusy) refineFocus(node);
+}
+
+function tidyBlueprint() {
+  if (!state.visible.size) return;
+  if (!state.view.focus) state.view.compactLayout = true;
+  renderCanvas(true, undefined, false, true);
+  notify("已整理当前蓝图");
 }
 
 function toggleHiddenSelection() {
@@ -539,18 +547,18 @@ function renderCanvasSelection() {
   const id = visibleSelection();
   const node = state.nodes.get(state.selected);
   const expandable = expandableSelection();
-  canvas.select(id, state.selected);
+  canvas.select(id, state.selected, state.view.mode === "agent");
   $("trace").disabled = !node || node.kind === "folder";
   $("view-expand").disabled = !expandable;
   $("expand-label").textContent = expandable ? `打开 ${expandable.name}` : "展开";
   $("expand-help").textContent = expandable?.kind === "file" ? "查看文件内的定义与关系"
     : expandable ? "查看文件夹内的结构与关系" : "选中文件夹或文件后查看内部结构";
   $("view-up").disabled = state.history.length === 0;
-  const canExitFocus = Boolean(state.view.focus && (!node || state.view.focus.id === node.id));
-  $("view-related").disabled = !canExitFocus && (!node || (!$("show-hidden").checked && state.hiddenContents.has(node.id)));
+  const canExitFocus = Boolean(state.view.focus);
+  $("view-related").disabled = !canExitFocus && !state.visible.has(state.selected);
   $("view-related").setAttribute("aria-pressed", String(canExitFocus));
   $("related-label").textContent = canExitFocus ? "退出聚焦" : "聚焦当前节点";
-  $("related-help").textContent = canExitFocus ? "恢复完整图谱" : "隐藏与所选内容不连通的节点";
+  $("related-help").textContent = canExitFocus ? "恢复当前画布的完整图谱和视角" : "整理所选节点及其一跳关系";
   const marked = state.hiddenMarks.has(node?.id);
   const inherited = !marked && state.hiddenContents.has(node?.id);
   $("view-hide").disabled = !state.visible.has(node?.id) || inherited;
@@ -560,45 +568,45 @@ function renderCanvasSelection() {
     : "隐藏选中的节点或块及相关连线";
 }
 
-function renderCanvas(reset, restoreCamera, keepCamera = false) {
+function renderCanvas(reset, restoreCamera, keepCamera = false, arrange = false) {
   const { graph, view } = state;
   const anchor = state.nodes.get(view.anchor);
   const isTrace = view.mode === "trace";
   const isFile = view.mode === "file";
+  const isAgent = view.mode === "agent";
   $("overview").setAttribute("aria-pressed", String(view.mode === "overview"));
   $("trace").setAttribute("aria-pressed", String(isTrace));
   $("show-imports").closest("label").hidden = isTrace || isFile;
-  $("show-columns").closest("label").hidden = !(isTrace || isFile) || !graph.columnRelations?.length;
-  $("depth-control").hidden = !isTrace;
-  const context = { overview: "总览图", directory: "子目录图", file: "文件视图", trace: "调用关系" }[view.mode];
+  $("show-columns").closest("label").hidden = !(isTrace || isFile || isAgent) || !graph.columnRelations?.length;
+  const context = { overview: "总览图", directory: "子目录图", file: "文件视图", trace: "调用关系", agent: "Agent 证据" }[view.mode];
   $("graph-context").textContent = anchor ? `${context} · ${anchor.name}` : context;
   $("graph-context").title = anchor?.qualified || anchor?.name || context;
-  const filters = { calls: $("show-calls").checked, imports: $("show-imports").checked, data: $("show-data").checked,
-    columns: $("show-columns").checked, dynamic: state.dynamic,
-    references: $("show-references").checked, requests: $("show-requests").checked, framework: $("show-framework").checked };
+  const activeFilters = view.filters || normalEdgeFilters;
+  for (const [name, input] of edgeControls) input.checked = activeFilters[name];
+  const filters = { ...activeFilters, dynamic: state.dynamic };
   const display = { ...graph, calls: state.dynamic ? [...graph.calls, ...(state.candidates || [])] : graph.calls.filter(allowed),
     requests: (graph.requests || []).filter(allowed), dataRelations: (graph.dataRelations || []).filter(allowed),
     columnRelations: (graph.columnRelations || []).filter(allowed) };
   function buildChart(snapshot) {
+    if (isAgent) return evidenceView(state.index, view.anchor, view.evidence);
     if (isTrace) return traceGraph(view.anchor, Number($("depth").value), snapshot, filters);
     if (view.mode === "directory") return directory(state.index, snapshot, view.anchor, filters);
     if (isFile) return fileView(state.index, snapshot, view.anchor, filters);
     return overview(state.index, snapshot, filters);
   }
   const chart = buildChart(display);
-  const marked = hiddenContents(state.index, state.hiddenMarks);
-  state.hiddenContents = marked;
+  const hidden = hiddenContents(state.index, state.hiddenMarks);
+  state.hiddenContents = hidden;
   const revealHidden = $("show-hidden").checked;
-  const suppressed = revealHidden ? new Set() : marked;
-  if (suppressed.has(view.focus?.id)) {
+  const suppressed = revealHidden ? new Set() : hidden;
+  if (view.focus && (suppressed.has(view.focus.id) || !state.nodes.has(view.focus.id))) {
+    restoreCamera = { ...view.focus.camera, fitted: false };
     delete view.focus;
     $("precision-notice").hidden = true;
   }
-  const focusedNode = state.nodes.get(view.focus?.id);
-  state.chartNodes = new Set(chart.nodes.map(({ id }) => id));
-  if (focusedNode && allowed(focusedNode) && !chart.nodes.some(({ id }) => id === focusedNode.id)) chart.nodes.push(focusedNode);
-  let eligible = chart;
-  if (suppressed.size && !isTrace && !isFile) {
+  $("depth-control").hidden = !isTrace || Boolean(view.focus);
+  let eligible = isAgent ? evidenceView(state.index, view.anchor, view.evidence, filters) : chart;
+  if (suppressed.size && !isTrace && !isFile && !isAgent) {
     // Reproject relations when an endpoint is grouped into another card.
     const visibleEdges = (edges) => edges.filter((edge) => edgeIsVisible(edge, suppressed));
     const projected = buildChart({ ...display, calls: visibleEdges(display.calls), imports: visibleEdges(display.imports),
@@ -608,10 +616,12 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
     eligible = { ...chart, edges: projected.edges };
   }
   eligible = omitHidden(eligible, suppressed);
-  const focus = connectedChart(eligible, view.focus?.id, state.index);
-  const shown = focus ? eligible.nodes.filter(({ id }) => focus.visible.has(id)) : eligible.nodes;
-  const shownEdges = focus ? eligible.edges.filter(({ source, target }) =>
-    focus.connected.has(source) && focus.connected.has(target)) : eligible.edges;
+  const focusedNode = state.nodes.get(view.focus?.id);
+  if (focusedNode && !eligible.nodes.some(({ id }) => id === focusedNode.id)) {
+    eligible = { ...eligible, nodes: [...eligible.nodes, focusedNode] };
+  }
+  const focus = view.focus ? focusedChart(eligible, view.focus.id, state.index) : null;
+  const { nodes: shown, edges: shownEdges, blocks: shownBlocks } = focus || eligible;
   const candidateCount = shownEdges.filter((edge) => edge.dynamic && edge.calls).length;
   $("dispatch-legend").hidden = !candidateCount;
   state.visible = new Set(shown.map((node) => node.id));
@@ -626,32 +636,39 @@ function renderCanvas(reset, restoreCamera, keepCamera = false) {
       : "打开包含 Python、C++、JavaScript、TypeScript 或 Rust 源码的项目目录。";
     empty.replaceChildren(element("strong", "", heading), element("p", "", hint));
   }
-  const blockCount = (chart.blocks || []).filter(({ id }) => state.visible.has(id)).length;
+  const blockCount = (shownBlocks || []).length;
   const caption = [
     plural(shown.length - blockCount, "个节点"),
     plural(shownEdges.length, "条关系"),
   ];
   if (blockCount) caption.splice(0, 0, plural(blockCount, "个块"));
   if (chart.hidden) caption.push(`画布还有 ${chart.hidden} 个节点未显示`);
+  if (isAgent && view.truncated) caption.push("仅显示部分证据");
   if (isTrace && !chart.edges.length) caption.push("暂无已解析的邻接调用");
-  if (focus) caption.push(`聚焦收起 ${eligible.nodes.length - shown.length} 个节点`);
-  const hiddenCount = chart.nodes.filter(({ id }) => marked.has(id)).length;
+  if (focus) caption.push(`一跳聚焦 · 收起 ${eligible.nodes.length - shown.length} 个节点`);
+  const hiddenCount = chart.nodes.filter(({ id }) => state.hiddenMarks.has(id)).length;
   if (hiddenCount) caption.push(`${revealHidden ? "已显示" : "已隐藏"} ${hiddenCount} 个标记项`);
   if (candidateCount) caption.push(plural(candidateCount, "条调用候选"));
   if (state.dynamic && state.candidateRequest) caption.push("正在加载调用候选");
   if (!isTrace && graph.warnings.length) caption.push(`${graph.warnings.length} 条扫描提示`);
   $("graph-caption").textContent = caption.join(" · ");
-  canvas.render(chart.nodes, chart.edges, {
-    key: JSON.stringify([view.mode, view.anchor]),
+  $("tidy").disabled = !shown.length;
+  const layout = focus || (view.compactLayout ? eligible : chart);
+  const key = JSON.stringify(view.focus ? [view.mode, view.anchor, "focus"] : [view.mode, view.anchor]);
+  if (arrange) canvas.layouts.delete(key);
+  canvas.render(layout.nodes, layout.edges, {
+    key,
     selected: visibleSelection(),
-    blocks: chart.blocks,
-    ranks: chart.ranks,
-    added: { nodes: chart.nodes, blocks: chart.blocks || [], edges: [], placements: new Map() },
+    blocks: layout.blocks,
+    ranks: view.compactLayout ? undefined : layout.ranks,
+    added: { nodes: layout.nodes, blocks: layout.blocks || [], edges: [], placements: new Map() },
     shown,
     shownEdges,
-    marked,
+    hiddenMarks: state.hiddenMarks,
+    hiddenContents: hidden,
     keepCamera,
     reset,
+    fit: arrange,
     restoreCamera,
     subtitle: (item) => {
       if (item.kind === "folder") return plural(item.fileCount, "个源码文件");
@@ -866,7 +883,7 @@ function codeDetails(container, node) {
     if (upstream.length) showCalls(container, "上游列", upstream, "target", "血缘证据");
     if (downstream.length) showCalls(container, "下游列", downstream, "source", "血缘证据");
     container.append(action("查看列血缘", () => {
-      $("show-columns").checked = true;
+      normalEdgeFilters.columns = true;
       navigate("trace", node.id);
     }));
   }
@@ -997,6 +1014,7 @@ function renderInspector() {
   container.replaceChildren();
   container.scrollTop = 0;
   const node = state.nodes.get(state.selected);
+  shareAgentSelection(node);
   $("copy-reference").disabled = !node;
   $("source-tab").disabled = !node?.path;
   $("source-tab").setAttribute("aria-pressed", String(state.tab === "source"));
@@ -1014,6 +1032,140 @@ async function fetchJson(path, options) {
   return value;
 }
 
+function canvasSession(payload, keepalive = false) {
+  return fetchJson("/api/v1/ui/session", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), keepalive,
+  });
+}
+
+function shareAgentSelection(node = state.nodes.get(state.selected)) {
+  const connection = agentConnection;
+  const project = state.graph?.project;
+  if (!connection || project?.id !== connection.project) return;
+  const selection = node ? { id: node.id, kind: node.kind, qualified: node.qualified, name: node.name,
+    ...(node.path ? { path: node.path, line: node.line ?? 1 } : {}) } : null;
+  const key = JSON.stringify([project.revision, selection]);
+  if (connection.selectionKey === key) return;
+  connection.selectionKey = key;
+  const selectionSequence = ++connection.selectionSequence;
+  canvasSession({ action: "selection", project: project.id, revision: project.revision, view: connection.view,
+    selection, selectionSequence }).catch(() => {
+    if (agentConnection === connection && connection.selectionSequence === selectionSequence) {
+      connection.selectionKey = undefined;
+    }
+  });
+}
+
+function stopAgentLink() {
+  const connection = agentConnection;
+  if (!connection) return;
+  clearTimeout(connection.timer);
+  agentConnection = null;
+  $("agent-link").setAttribute("aria-pressed", "false");
+  canvasSession({ action: "close", project: connection.project, view: connection.view }, true).catch(() => {});
+}
+
+async function toggleAgentLink() {
+  if (agentConnection) {
+    stopAgentLink();
+    notify("已关闭 Agent 联动");
+    return;
+  }
+  const graph = state.graph;
+  if (!graph) return;
+  $("agent-link").disabled = true;
+  const project = graph.project.id;
+  try {
+    const { view } = await canvasSession({ action: "connect", project });
+    if (state.graph.project.id !== project || state.graph.scope?.generation !== graph.scope?.generation) {
+      await canvasSession({ action: "close", project, view });
+      return;
+    }
+    agentConnection = { project, view, after: 0, selectionSequence: 0 };
+    $("agent-link").setAttribute("aria-pressed", "true");
+    notify("已开启 Agent 联动，可在对话中直接询问当前选中项。");
+    pollAgentView(agentConnection);
+  } catch (error) {
+    notify(error.message);
+  } finally {
+    $("agent-link").disabled = false;
+  }
+}
+
+async function pollAgentView(connection) {
+  shareAgentSelection();
+  try {
+    const { sequence, presentation } = await canvasSession({
+      action: "poll", project: connection.project, view: connection.view, after: connection.after,
+    });
+    if (agentConnection !== connection) return;
+    connection.after = sequence;
+    if (presentation) await showAgentPresentation(presentation, () => agentConnection === connection);
+  } catch (error) {
+    if (agentConnection === connection) {
+      stopAgentLink();
+      notify(error.message);
+    }
+  } finally {
+    if (agentConnection === connection) connection.timer = setTimeout(() => pollAgentView(connection), 1200);
+  }
+}
+
+async function showAgentPresentation({ reference, edges, truncated }, isCurrent) {
+  const previous = state.graph;
+  const graph = previous.project.revision === reference.revision ? previous : await fetchJson("/api/project");
+  if (!isCurrent()) return;
+  if (graph.project.id !== reference.project || graph.project.revision !== reference.revision) {
+    notify("图谱范围已变化，请从对话中重新展示证据。");
+    return;
+  }
+  if (state.graph !== previous) return;
+  if (graph !== previous) ingest(graph, true, true);
+  const node = state.nodes.get(reference.id);
+  if (!node) return;
+  if (state.view.mode !== "agent") {
+    state.history.push({ view: state.view, selected: state.selected, camera: canvas.snapshot() });
+  }
+  const filters = { ...normalEdgeFilters };
+  for (const edge of edges) {
+    const name = evidenceFilter(edge.kind);
+    if (name) filters[name] = true;
+  }
+  state.view = { mode: "agent", anchor: node.id, file: node.file, evidence: edges, truncated, filters };
+  if (node.dynamic && !state.dynamic) setAnalysisMode(true);
+  render(true);
+  selectNode(node.id);
+  canvas.reveal(node.id);
+  if (reference.line) {
+    state.tab = "source";
+    state.sourceStart = reference.line;
+    renderInspector();
+  }
+}
+
+async function followWorkbenchLink() {
+  const hash = location.hash;
+  if (!hash.startsWith("#evidence?")) return openReference();
+  const params = new URLSearchParams(hash.slice(10));
+  const endpoint = `/api/v1/ui/evidence?${params}`;
+  try {
+    let presentation;
+    try {
+      presentation = await fetchJson(endpoint);
+    } catch (error) {
+      const file = `f:${params.get("path")}`;
+      if (location.hash !== hash || params.get("project") !== state.graph?.project.id ||
+          !state.nodes.has(file) || state.nodes.has(params.get("id"))) throw error;
+      await requestScope(file);
+      if (location.hash !== hash) return;
+      presentation = await fetchJson(endpoint);
+    }
+    await showAgentPresentation(presentation, () => location.hash === hash);
+  } catch (error) {
+    if (location.hash === hash) notify(error.message);
+  }
+}
+
 async function copyReference() {
   const graph = state.graph;
   const id = state.selected;
@@ -1022,7 +1174,8 @@ async function copyReference() {
   try {
     const { node, reference } = await fetchJson(`/api/v1/node?${params}`);
     if (state.graph !== graph || state.selected !== id) return;
-    const text = JSON.stringify({ name: node.qualified, ...reference }, null, 2);
+    const text = JSON.stringify({ name: node.qualified, ...reference,
+      ...(agentConnection?.project === graph.project.id ? { view: agentConnection.view } : {}) }, null, 2);
     try {
       await navigator.clipboard.writeText(text);
       notify("已复制节点引用，可粘贴到 agent 上下文");
@@ -1116,17 +1269,19 @@ async function browseProject() {
 }
 
 async function load(data, keepSelection = false) {
+  const reopenEvidence = keepSelection && state.view.mode === "agent" && location.hash.startsWith("#evidence?");
   $("workspace").setAttribute("aria-busy", "true");
-  for (const id of ["refresh", "open", "load-demo", "submit"]) $(id).disabled = true;
+  for (const id of ["rescan", "open", "load-demo", "submit"]) $(id).disabled = true;
   $("form-error").hidden = true;
   try {
     const graph = await fetchJson("/api/project", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
     });
     ingest(graph, keepSelection);
-    if (keepSelection) requestScope();
+    if (reopenEvidence) await followWorkbenchLink();
+    else if (keepSelection) requestScope();
     $("open-dialog").close();
-    notify(keepSelection ? "蓝图已刷新" : `已打开 ${graph.name}`);
+    notify(keepSelection ? "项目已重新扫描" : `已打开 ${graph.name}`);
   } catch (error) {
     if ($("open-dialog").open) {
       $("form-error").textContent = error.message;
@@ -1136,7 +1291,7 @@ async function load(data, keepSelection = false) {
     }
   } finally {
     $("workspace").setAttribute("aria-busy", "false");
-    for (const id of ["refresh", "open", "load-demo", "submit"]) $(id).disabled = false;
+    for (const id of ["rescan", "open", "load-demo", "submit"]) $(id).disabled = false;
   }
 }
 
@@ -1248,7 +1403,10 @@ $("overview").addEventListener("click", () => {
 $("trace").addEventListener("click", () => navigate("trace", state.selected));
 $("view-expand").addEventListener("click", () => expandSelection());
 $("view-up").addEventListener("click", goUp);
-$("view-related").addEventListener("click", toggleFocus);
+$("view-related").addEventListener("click", (event) => {
+  event.currentTarget.closest(".canvas-tool").classList.add("hint-dismissed");
+  toggleFocus();
+});
 $("view-hide").addEventListener("click", toggleHiddenSelection);
 $("dismiss-precision").addEventListener("click", () => { $("precision-notice").hidden = true; });
 function setAnalysisMode(dynamic) {
@@ -1275,17 +1433,28 @@ function setAnalysisMode(dynamic) {
 $("analysis-mode").addEventListener("click", () => {
   if (state.graph) setAnalysisMode(!state.dynamic);
 });
-for (const id of ["show-calls", "show-imports", "show-data", "show-columns", "depth", "show-references", "show-requests", "show-framework"]) {
-  $(id).addEventListener("change", () => {
+for (const [name, input] of edgeControls) {
+  input.addEventListener("change", () => {
     if (!state.graph) return;
-    renderCanvas(false);
-    if (id === "depth") requestScope();
+    const { view } = state;
+    (view.filters || normalEdgeFilters)[name] = input.checked;
+    renderCanvas(false, undefined, view.mode === "agent");
+    if (input.checked && view.mode === "agent" && !view.evidence.some((edge) => evidenceFilter(edge.kind) === name)) {
+      notify(`当前证据图未包含${input.labels[0].textContent.trim()}关系`);
+    }
   });
 }
+$("depth").addEventListener("change", () => {
+  if (!state.graph) return;
+  renderCanvas(false);
+  requestScope();
+});
 $("show-hidden").addEventListener("change", () => { if (state.graph) renderCanvas(false, undefined, true); });
 $("detail-tab").addEventListener("click", () => { if (state.graph) { state.tab = "detail"; renderInspector(); } });
 $("copy-reference").addEventListener("click", copyReference);
-window.addEventListener("hashchange", openReference);
+$("agent-link").addEventListener("click", toggleAgentLink);
+window.addEventListener("pagehide", stopAgentLink);
+window.addEventListener("hashchange", followWorkbenchLink);
 $("source-tab").addEventListener("click", () => {
   state.tab = "source";
   state.sourceStart = null;
@@ -1302,7 +1471,8 @@ $("open").addEventListener("click", () => {
   $("project-path").select();
 });
 $("browse-project").addEventListener("click", browseProject);
-$("refresh").addEventListener("click", () => load({}, true));
+$("tidy").addEventListener("click", tidyBlueprint);
+$("rescan").addEventListener("click", () => load({}, true));
 $("load-demo").addEventListener("click", () => load({ demo: true }));
 $("cancel").addEventListener("click", () => $("open-dialog").close());
 $("project-form").addEventListener("submit", (event) => {
@@ -1313,7 +1483,7 @@ $("project-form").addEventListener("submit", (event) => {
 
 fetchJson("/api/project").then((graph) => {
   ingest(graph);
-  return openReference();
+  return followWorkbenchLink();
 }).catch((error) => {
   $("graph-context").textContent = "项目读取失败";
   $("workspace").setAttribute("aria-busy", "false");

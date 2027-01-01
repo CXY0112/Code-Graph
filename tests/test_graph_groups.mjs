@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Canvas } from "../codegraph/web/graph.js";
-import { ROOT, addRelatedDependencies, connectedChart, directory, fileView, hiddenContents, hierarchy,
-  omitHidden, overview, relatedDependencies } from "../codegraph/web/views.js";
+import { ROOT, addRelatedDependencies, focusedChart, directory, fileView, hiddenContents, hierarchy,
+  omitHidden, overview, relatedDependencies, evidenceView } from "../codegraph/web/views.js";
 
 const demo = "f:app/demo.py";
 const bindings = "f:native/bindings.cpp";
@@ -29,6 +29,58 @@ const graph = {
 };
 const index = hierarchy(graph);
 const filters = { calls: true, imports: true };
+
+test("agent evidence preserves provider-to-consumer arrows and candidate status", () => {
+  const evidence = evidenceView(index, main, [
+    { source: increment, target: main, kind: "call", status: "resolved" },
+    { source: addOne, target: increment, kind: "call", status: "candidate" },
+    { source: header, target: bindings, kind: "import", status: "resolved" },
+  ]);
+  assert.deepEqual(evidence.edges, [
+    { source: main, target: increment, calls: 1, dynamic: false },
+    { source: increment, target: addOne, calls: 1, dynamic: true },
+    { source: bindings, target: header, imports: 1, dynamic: false },
+  ]);
+  assert(evidence.blocks.some(({ id, members }) => id === bindings && members.includes(increment)));
+});
+
+test("agent evidence filters remove the selected relation kinds and their exclusive nodes", () => {
+  const datum = { id: "value", kind: "data", file: demo };
+  const scoped = hierarchy({ ...graph, nodes: [...graph.nodes, datum] });
+  const edges = [
+    { source: increment, target: main, kind: "call", status: "resolved" },
+    { source: datum.id, target: main, kind: "read", status: "resolved" },
+    { source: header, target: main, kind: "import", status: "resolved" },
+  ];
+  const dataOnly = evidenceView(scoped, main, edges, { data: true });
+  assert.deepEqual(dataOnly.nodes.map(({ id }) => id), [main, datum.id]);
+  assert.deepEqual(dataOnly.edges, [{ source: main, target: datum.id, read: 1, dynamic: false }]);
+  const noEdges = evidenceView(scoped, main, edges, {});
+  assert.deepEqual(noEdges.nodes.map(({ id }) => id), [main]);
+  assert.deepEqual(noEdges.blocks, []);
+});
+
+test("incoming detours finish perpendicular to the card at separate ports", () => {
+  const positions = new Map([[main, { x: 0, y: 70 }], ["obstacle", { x: 250, y: 65 }]]);
+  const paths = [];
+  const lines = [];
+  for (let i = 0; i < 7; i += 1) {
+    const source = `caller-${i}`;
+    positions.set(source, { x: 520, y: i * 42 });
+    lines.push({ source, target: main, path: { setAttribute: (_name, value) => paths.push(value) } });
+  }
+  Canvas.prototype.updateWires.call({ positions, lines, displayed: new Set(positions.keys()), blocks: new Map() });
+  const ports = new Set();
+  for (const path of paths) {
+    const coordinates = path.match(/-?\d+(?:\.\d+)?/g).map(Number);
+    const [controlX, controlY, endX, endY] = coordinates.slice(-4);
+    assert.equal(endX, 186.5);
+    assert.equal(controlY, endY);
+    assert(controlX > endX);
+    ports.add(endY);
+  }
+  assert.equal(ports.size, lines.length);
+});
 
 function detect(chart, id, openFile) {
   const edges = relatedDependencies(index, graph, index.nodes.get(id));
@@ -76,17 +128,20 @@ test("an added file groups functions already visible in the call trace", () => {
   assert.equal(result.edges[0].imports, 1);
 });
 
-test("focus follows dependencies in both directions without expanding the rest of a file block", () => {
+test("focus shows one-hop relationships and only the necessary file headers", () => {
   const isolated = fn("isolated", bindings);
   const snapshot = { ...graph, nodes: [...graph.nodes, isolated] };
   const tree = hierarchy(snapshot);
   const chart = { nodes: [...snapshot.nodes], edges: graph.calls, blocks: [{ id: bindings, members: [increment, isolated.id] }] };
-  const focus = connectedChart(chart, addOne, tree);
-  assert.deepEqual(focus.connected, new Set([addOne, increment, main]));
-  assert.ok(focus.visible.has(bindings));
-  assert.ok(!focus.visible.has(isolated.id));
-  assert.deepEqual(connectedChart(chart, isolated.id, tree).visible, new Set([isolated.id, bindings]));
-  assert.ok(connectedChart(chart, bindings, tree).connected.has(isolated.id));
+  const focus = focusedChart(chart, addOne, tree);
+  assert.deepEqual(new Set(focus.nodes.map(({ id }) => id)), new Set([addOne, increment, bindings]));
+  assert.deepEqual(focus.blocks, [{ id: bindings, members: [increment] }]);
+  assert.deepEqual(focus.edges, [graph.calls[1]]);
+  assert.deepEqual(new Set(focusedChart(chart, isolated.id, tree).nodes.map(({ id }) => id)),
+    new Set([isolated.id, bindings]));
+  assert.ok(focusedChart(chart, bindings, tree).nodes.some(({ id }) => id === isolated.id));
+  const triangle = { ...chart, edges: [...chart.edges, { source: main, target: addOne }] };
+  assert.deepEqual(focusedChart(triangle, increment, tree).edges, graph.calls);
 });
 
 test("dynamic candidates can add focus paths, and data links survive a disabled call filter", () => {
@@ -96,13 +151,13 @@ test("dynamic candidates can add focus paths, and data links survive a disabled 
       { source: increment, target: "state", evidenceNode: increment, kind: "read" }] };
   const tree = hierarchy(snapshot);
   const dataOnly = fileView(tree, snapshot, demo, { calls: false, data: true });
-  const focus = connectedChart(dataOnly, "state", tree);
-  assert.deepEqual(focus.connected, new Set(["state", main, increment]));
-  assert.ok(focus.visible.has(bindings));
+  const focus = focusedChart(dataOnly, "state", tree);
+  assert.deepEqual(new Set(focus.nodes.map(({ id }) => id)), new Set(["state", main, increment, bindings]));
   assert.ok(overview(tree, snapshot, { calls: false, imports: false, data: true }).nodes.includes(state));
   const dynamic = { ...snapshot, calls: [{ source: main, target: addOne, dynamic: true }] };
   const dynamicView = fileView(tree, dynamic, demo, { calls: true, data: true });
-  assert.ok(connectedChart(dynamicView, "state", tree).connected.has(addOne));
+  assert.ok(!focusedChart(dynamicView, "state", tree).nodes.some(({ id }) => id === addOne));
+  assert.ok(focusedChart(dynamicView, main, tree).nodes.some(({ id }) => id === addOne));
 });
 
 test("reselecting a card keeps unrelated wires muted", () => {
@@ -152,7 +207,7 @@ test("hiding a block includes descendants and prevents focus paths through hidde
   const visible = omitHidden(base, hiddenContents(index, marks));
   assert.ok(visible.nodes.every(({ id }) => id !== bindings && id !== increment));
   assert.ok(visible.blocks.every(({ id }) => id !== bindings));
-  assert.ok(!connectedChart(visible, addOne, index).visible.has(demo));
+  assert.ok(!focusedChart(visible, addOne, index).nodes.some(({ id }) => id === demo));
   marks.delete(bindings);
   assert.deepEqual(hiddenContents(index, marks), new Set([increment]));
   assert.ok(omitHidden(base, hiddenContents(index, marks)).nodes.some(({ id }) => id === bindings));

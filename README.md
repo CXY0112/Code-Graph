@@ -8,7 +8,7 @@
 
 *内置示例 parcel_flow。调用路径展示下单函数如何关联库存、定价、存储和通知。*
 
-## 快速开始
+## 使用方式一 · 独立工作台
 
 准备 Python 3.12 或更新版本。下面的命令会打开内置示例。
 
@@ -33,9 +33,11 @@ python -m codegraph "D:\Projects\my-project"
 
 1. 在**总览图**辨认 `main.py`、`routing` 和 `orders`。双击 `orders` 打开子目录图，再打开 `service.py` 进入文件视图。
 2. 选中 `create_order`，从详情打开**调用路径**。在画布上点选关联函数，核对连线、签名和上下游。
-3. 点击**调用点**跳到源码行。需要缩小范围时，用「聚焦当前节点」或暂时隐藏无关的节点和块。
+3. 点击**调用点**跳到源码行。「聚焦当前节点」在当前画布保留一跳关系并重新排版，也可以暂时隐藏节点和块。
 
 顶部可直接点文字筛选关系。左下角图例说明边的类型和方向，缩略图可点击固定。中键拖动画布、Ctrl + 滚轮缩放，也可以拖动节点和块重新布局。
+
+点击「整理蓝图」重新排列当前可见的内容。用筛选栏的「隐藏」显示暂时隐藏的内容时，只有主动隐藏的节点和块会带「隐藏」角标，选中它即可取消标记。需要重新读取源码时，在「打开项目」中选择「重新扫描当前项目」。
 
 ## 可分析的关系
 
@@ -96,16 +98,55 @@ python -m codegraph examples/python_cpp
 
 </details>
 
-## 把图谱交给 Agent
+## 使用方式二 · Agent 工具（MCP）
 
-选中节点，在详情点击「复制引用」，再将引用交给本机的 Agent。Agent 可以使用本地 `/api/v1/` 搜索符号、查关系和取源码证据，再用结果中的 `open` 链接回到画布或源码行。使用期间保持工作台运行并打开对应项目。 [Code Graph Skill](skills/code-graph/SKILL.md) · [分析 API](skills/code-graph/references/api.md)
+Code Graph 提供本地 stdio MCP 服务。Agent 可用它搜索目录和符号、按需分析、查询关系和读取源码证据。界面与 MCP 共用分析后端。
+
+在 Code Graph 仓库目录安装 Agent 依赖。
+
+```powershell
+python -m pip install -r requirements-mcp.txt
+```
+
+启动独立工作台后，把以下配置加入 Harness 的 MCP 设置。用本机路径替换启动脚本。若 Harness 使用其他 Python 环境，将 `python` 替换为已安装依赖的解释器绝对路径。
+
+```json
+{
+  "mcpServers": {
+    "code-graph": {
+      "command": "python",
+      "args": ["D:/Projects/Code-Graph/codegraph_mcp.py", "--workbench", "http://127.0.0.1:8765"]
+    }
+  }
+}
+```
+
+Codex 使用以下 `config.toml` 配置。
+
+```toml
+[mcp_servers.code-graph]
+command = "python"
+args = ["D:/Projects/Code-Graph/codegraph_mcp.py", "--workbench", "http://127.0.0.1:8765"]
+```
+
+两种启动参数按使用场景选择。
+
+| 参数 | 行为 |
+| --- | --- |
+| `--workbench http://127.0.0.1:8765` | 连接已经运行的工作台，共用当前项目和分析范围。 |
+| `--project D:/Projects/my-project` | 由 Harness 启动该项目的本地后端，浏览器按需打开。用 `get_project` 返回的地址访问同一工作台。可加 `--port 8766` 固定端口。 |
+
+**画布与对话联动**。在顶栏启用「Agent 联动」，选中节点或块，然后在对话中问「当前选中项改动会影响哪里？请在画布高亮证据」。Agent 可用 `get_canvas_selection` 读取选择，用 `show_in_workbench` 把关系和源码展示在同一个标签页。关闭联动即停止双向同步。「复制引用」和证据图链接仍可单独使用。刷新页面、切换项目或重新扫描后需重新开启联动。
+
+关系查询的覆盖取决于当前分析范围。询问某个入口涉及哪些调用时，可以先让 Agent 分析入口文件，再查询目标函数的上下游。结果中的 `candidate` 表示推断候选。Harness 的 MCP 进程需能访问运行工作台的同一台机器。 [Code Graph Skill](skills/code-graph/SKILL.md) · [分析 API](skills/code-graph/references/api.md)
 
 ## 本次更新
 
-- 深色复古像素与浅色工业灰主题可切换。图例与画布共用关系色和线型。
-- 关系筛选改为点击文字。字标加入随悬停时间增强的信号抖动。
-- 详情直接显示可打开的文件或文件夹名，并显示源码的最后修改时间。
+- 提供独立工作台和本地 MCP 两种使用方式，Agent 可查询图谱、读取源码和打开证据图。
+- 顶栏「Agent 联动」支持双向同步，Agent 可读取当前选择并在同一画布高亮分析结果。开启时显示像素扫光。
+- 聚焦保留当前画布的一跳关系。可一键整理布局，并通过角标识别手动隐藏的节点和块。
+- 证据图支持关系筛选，外部文件有独立样式，箭头沿目标节点边缘垂直收口。
 
-下一步继续优化从入口到源码的导航，并完善 Agent Harness 的图谱查询、引用与回跳。
+下一步继续优化从入口到源码的导航，并扩展基于测试失败与堆栈信息的溯源分析。
 
 [Apache-2.0 许可证](LICENSE)

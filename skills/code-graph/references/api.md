@@ -9,12 +9,15 @@
 | `node` | `id` 为节点标识。返回定义、引用、直接子节点和未解析线索。`limit` 限制子节点和未解析线索各自的数量，默认 20，上限 100。`offset` 为子节点列表的起始序号，从 1 开始。 |
 | `relations` | `id` 为节点标识。`direction` 可取 `dependencies`、`dependents`、`both`，默认 `both`。`kind` 可取 `all`、`call`、`import`、`reference`、`request`、`read`、`write`、`route`、`render`、`event`、`column-read`、`column-write` 或 `lineage`。可用 `analyzer` 限定来源。`depth` 默认 1，上限 5。`limit` 默认 40，上限 200。 |
 | `source` | `id` 为节点标识，`line` 可指定源码行，默认从定义开始。返回源码窗口、行号范围和链接。 |
+| `metadata` | `id` 为节点标识。返回最后修改时间 `modifiedAt`，采用 Unix 毫秒时间戳。 |
 | `dispatch` | `id` 为 Python 函数节点标识。返回该函数一跳范围内的调用候选。`limit` 默认 40，上限 200。 |
 | `candidates` | 当前版本的候选调用，可按 `offset` 分页，序号从 1 开始。`limit` 默认 500，上限 2,000。返回 `total` 和候选边。 |
 | `precision` | 必须提供 `id`、`project` 和 `revision`，返回某节点的 JARVIS 精查进度、入口清单和预算。 |
 | `resolve` | 传入引用中的 `project`、`revision`、`id`、`kind`、`qualified` 及已有的 `path`、`line`。刷新后按文件、类型和限定名定位唯一的当前定义，并返回新引用。 |
+| `ui/evidence` | 接受同一节点引用和可选的 `direction`、`relation`、`depth`。返回画布所需的节点引用与关系摘要，最多 16 条关系。`relation` 使用 `relations` 的关系类型枚举。 |
+| `ui/selection` | 提供当前 `project` 和可选的画布标识 `view`。返回 `selected`（当前选择及其引用）、`empty`（未选中）、`disconnected`（联动未开启或已结束）或 `multiple`（存在多个联动画布，可用对应的 `view` 再查询）。 |
 
-按需工作台的响应带有 `scope`。`catalogFiles` 是全仓目录覆盖，`indexedFiles` 是当前分析快照中的文件数。需要分析另一个范围时，向 `/api/v1/analyze` 发送同源 JSON `POST`，传入 `project`、`scope.generation` 对应的 `generation`、目标目录或节点 `id`，以及可选的 `depth`（1–5，默认 2）。响应为更新后的图谱。后续查询关系使用它的 `project.revision`。刷新蓝图会生成新的 `generation`。未纳入当前范围的文件仍可用 `search` 和 `source` 查找路径与源码。
+按需工作台的响应带有 `scope`。`catalogFiles` 是全仓目录覆盖，`indexedFiles` 是当前分析快照中的文件数。需要分析另一个范围时，向 `/api/v1/analyze` 发送同源 JSON `POST`，传入 `project`、`scope.generation` 对应的 `generation`、目标目录或节点 `id`，以及可选的 `depth`（1–5，默认 2）。响应默认返回更新后的图谱。传入 `summary: true` 时，仅返回同一版本的项目摘要。后续查询使用返回的 `project.revision`。重新扫描项目会生成新的 `generation`。未纳入当前范围的文件仍可用 `search` 和 `source` 查找路径与源码。
 
 `dependencies` 沿图谱箭头向上游查，`dependents` 向下游查。调用和导入从被使用者指向使用者。数据边按「写入方 → 数据 → 读取方」返回，数据节点提供 `subtype`、`namespace` 和定位信息。`evidence.node` 是实际证据所在的节点，可用它和 `evidence.start` 调用 `source`，或打开 `evidence.open` 在画布核对。证据可带起止列，按从 0 开始的 UTF-8 字节偏移记录。`status` 为 `resolved` 或 `candidate`，`analyzer` 记录关系来源，`truncated` 表示查询达到了返回上限。
 
@@ -33,6 +36,8 @@ Rust 文件节点的 `analysisState` 可能为 `catalog`、`partial` 或 `indexe
 HTTP 请求边沿依赖方向从后端处理方指向前端请求方。用 `kind=request` 查询。`evidence` 指向前端请求点，`route.method` 和 `route.path` 是匹配依据，`route.evidence` 指向 Next.js 或 Python 路由。经封装匹配时，`transport` 提供封装里的 `fetch` 证据。可用时，`routing[]` 提供 Next.js 代理规则和 FastAPI 挂载证据。未确定的运行时分支和多个匹配保留为 `candidate`。
 
 「复制引用」生成的 JSON 可直接作为 agent 上下文，`reference.open` 是返回画布的链接。图谱刷新后，旧引用可以重新定位到定义。此前的调用行应使用新图谱重新查询，再附上更新后的证据链接。
+
+MCP 的 `show_in_workbench` 返回两种链接。`open` 使用 `#evidence?`，打开带关系高亮和源码的证据图。`sourceOpen` 指向单个源码位置。证据图链接可在 Harness 的浏览器面板或本机外部浏览器打开。
 
 查询执行关系通过 `kind=call` 返回。`evidence` 指向调用点，`query.dialect` 记录 SQL 方言或 Cypher，`query.evidence` 指向查询语句。对查询或资源节点使用 `kind=read` 或 `kind=write` 可检查表、视图、Neo4j 标签和关系类型的读写证据。资源节点的 `namespace` 可区分作用域不同的同名资源。
 

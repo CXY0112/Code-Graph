@@ -232,6 +232,6 @@ class Precision:
             raise subprocess.TimeoutExpired("JARVIS", 0)
         subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", str(RUNNER), str(engine),
                         str(manifest), str(destination)], check=True, timeout=remaining,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(destination.read_text(encoding="utf-8"))

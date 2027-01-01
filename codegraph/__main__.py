@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .agent_api import PREFIX, AgentQuery, QueryError
+from .agent_view import AgentViews, evidence_presentation
 from .analysis import Analyzer
 from .precision import Precision
 from .scoped_workspace import ScopedWorkspace
@@ -45,6 +46,7 @@ class Workbench(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.directory_dialog = threading.Lock()
         self.precision = Precision()
+        self.agent_views = AgentViews()
 
     def open_project(self, root):
         if self.scope_factory is None:
@@ -93,6 +95,25 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == PREFIX + "precision":
             params = {key: values[0] for key, values in parse_qs(url.query).items()}
             self.refine(params, start=False)
+        elif url.path == PREFIX + "ui/evidence":
+            try:
+                result = evidence_presentation(self.server.project, f"http://{self.server.address}", parse_qs(url.query))
+            except QueryError as error:
+                self.json(error.status, {"error": str(error)})
+            else:
+                self.json(200, result)
+        elif url.path == PREFIX + "ui/selection":
+            params = parse_qs(url.query)
+            try:
+                with self.server.lock:
+                    result = self.server.agent_views.read_selection(
+                        self.server.project, f"http://{self.server.address}",
+                        params.get("project", [""])[0], params.get("view", [None])[0],
+                    )
+            except QueryError as error:
+                self.json(error.status, {"error": str(error)})
+            else:
+                self.json(200, result)
         elif url.path.startswith(PREFIX):
             query = AgentQuery(self.server.project, f"http://{self.server.address}", parse_qs(url.query))
             try:
@@ -135,7 +156,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.valid_host():
             return
-        if self.path not in {"/api/project", "/api/pick-directory", PREFIX + "precision", PREFIX + "analyze"}:
+        if self.path not in {"/api/project", "/api/pick-directory", PREFIX + "precision", PREFIX + "analyze",
+                             PREFIX + "ui/session", PREFIX + "ui/present"}:
             self.json(404, {"error": "页面不存在"})
             return
         if self.headers.get("Origin") != f"http://{self.server.address}":
@@ -157,6 +179,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == PREFIX + "analyze":
             self.analyze_scope(data)
             return
+        if self.path in {PREFIX + "ui/session", PREFIX + "ui/present"}:
+            try:
+                with self.server.lock:
+                    result = self.server.agent_views.respond(
+                        self.server.project, f"http://{self.server.address}", data,
+                        present=self.path == PREFIX + "ui/present",
+                    )
+            except QueryError as error:
+                self.json(error.status, {"error": str(error)})
+            else:
+                self.json(200, result)
+            return
         if self.path == "/api/pick-directory":
             self.pick_directory(data.get("path", ""))
             return
@@ -165,6 +199,7 @@ class Handler(BaseHTTPRequestHandler):
                 current = self.server.project.graph["path"]
                 root = DEMO if data.get("demo") is True else Path(data.get("path") or current).expanduser()
                 self.server.workspace, self.server.project = self.server.open_project(root)
+                self.server.agent_views.clear()
                 project = self.server.project
         except (OSError, RuntimeError, ValueError):
             self.json(400, {"error": "目录不存在或无法读取，请检查项目路径"})
@@ -208,7 +243,11 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, ValueError):
             self.json(400, {"error": "当前范围无法分析，请检查文件是否已移动或不可读"})
             return
-        self.json(200, project.graph)
+        if params.get("summary") is True:
+            query = AgentQuery(project, f"http://{self.server.address}", {})
+            self.json(200, query.respond("project"))
+        else:
+            self.json(200, project.graph)
 
     def refine(self, params, *, start):
         index = self.server.project
@@ -236,7 +275,8 @@ class Handler(BaseHTTPRequestHandler):
                 start = Path(self.server.project.graph["path"])
             result = subprocess.run(
                 [sys.executable, "-B", str(HERE / "picker.py"), str(start.absolute())],
-                capture_output=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             selected = json.loads(result.stdout)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
@@ -248,6 +288,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *_args):
         pass
+
+
+def create_workbench(port, project, frontend_scope=None, rust_options=None):
+    def scope_factory(path):
+        is_initial = path.resolve() == project
+        return ScopedWorkspace(path, frontend_scope=frontend_scope if is_initial else None,
+                               rust_options=rust_options if is_initial and rust_options is not None else RustOptions())
+
+    return Workbench(port, project, scope_factory=scope_factory)
 
 
 def main():
@@ -265,12 +314,7 @@ def main():
         project = args.project.expanduser().resolve(strict=True)
         rust_options = RustOptions(tuple(args.rust_feature), args.rust_target, args.rust_trusted, not args.rust_no_default_features)
 
-        def scope_factory(path):
-            is_initial = path.resolve() == project
-            return ScopedWorkspace(path, frontend_scope=args.frontend_scope if is_initial else None,
-                                   rust_options=rust_options if is_initial else RustOptions())
-
-        server = Workbench(args.port, project, scope_factory=scope_factory)
+        server = create_workbench(args.port, project, args.frontend_scope, rust_options)
     except (OSError, RuntimeError, ValueError, OverflowError) as exc:
         parser.exit(1, f"启动失败：{exc}\n")
     with server:

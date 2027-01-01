@@ -8,7 +8,7 @@
 
 *The bundled parcel_flow example shows how order creation connects inventory, pricing, storage, and notifications.*
 
-## Quick start
+## Option 1 · Standalone workbench
 
 Use Python 3.12 or later. These commands open the bundled example.
 
@@ -33,9 +33,11 @@ The workbench listens on [127.0.0.1:8765](http://127.0.0.1:8765/) by default. Us
 
 1. In the **overview**, find `main.py`, `routing`, and `orders`. Double-click `orders` to open its directory graph, then open `service.py` to inspect the file.
 2. Select `create_order` and open its **call path** from the details pane. Select neighboring functions to inspect their signatures and relationships.
-3. Open a **call site** to jump to the source line. To reduce the visible scope, focus the current node or temporarily hide unrelated nodes and groups.
+3. Open a **call site** to jump to the source line. Focus the current node to arrange its one-hop neighborhood on the same canvas, or temporarily hide nodes and groups.
 
 Click the relation labels above the canvas to toggle them. The legend explains edge types and direction, and the minimap can be pinned. Pan with the middle mouse button, zoom with Ctrl + scroll, or drag nodes and groups to rearrange the canvas.
+
+Use **整理蓝图** to arrange the items currently visible. When you reveal hidden items, nodes and groups that were explicitly hidden carry a **隐藏** badge. Select one to remove its mark. To read updated source files, choose **重新扫描当前项目** from the Open Project dialog.
 
 ## Supported relationships
 
@@ -96,16 +98,55 @@ Enable the data filter to see reads and writes. File and call-path views with co
 
 </details>
 
-## Share graph context with an agent
+## Option 2 · Agent tool (MCP)
 
-Select a node and copy its reference from the details pane. A local agent can use `/api/v1/` to search symbols, inspect relationships, and retrieve source evidence. The returned `open` links lead back to the canvas or source line. Keep the workbench running with the matching project open. [Code Graph Skill](skills/code-graph/SKILL.md) · [Analysis API](skills/code-graph/references/api.md)
+The local stdio MCP server lets agents search paths and symbols, analyze a scope, inspect relationships, and read source evidence. It shares the workbench's analysis backend.
+
+Install the Agent dependencies from the Code Graph checkout.
+
+```powershell
+python -m pip install -r requirements-mcp.txt
+```
+
+Start the standalone workbench and add the following to your harness's MCP settings. Replace the example script path with the path to your checkout. If your harness uses a different Python environment, provide the full path to the interpreter where you installed the dependencies.
+
+```json
+{
+  "mcpServers": {
+    "code-graph": {
+      "command": "python",
+      "args": ["D:/Projects/Code-Graph/codegraph_mcp.py", "--workbench", "http://127.0.0.1:8765"]
+    }
+  }
+}
+```
+
+For Codex, use this `config.toml` entry.
+
+```toml
+[mcp_servers.code-graph]
+command = "python"
+args = ["D:/Projects/Code-Graph/codegraph_mcp.py", "--workbench", "http://127.0.0.1:8765"]
+```
+
+Choose a launch mode.
+
+| Argument | Behavior |
+| --- | --- |
+| `--workbench http://127.0.0.1:8765` | Attach to a running workbench and share its project and current analysis scope. |
+| `--project D:/Projects/my-project` | Let the harness host the local backend for that project. Open the URL returned by `get_project` whenever you need the browser UI. Add `--port 8766` to pin the port. |
+
+**Connect the canvas to a conversation.** Enable **Agent 联动** in the top bar, select a node or group, and ask “What would changes to the current selection affect? Highlight the evidence on the canvas.” The agent can read your selection with `get_canvas_selection` and show the relationships and source in the same tab with `show_in_workbench`. Turning off the link stops sync in both directions. Copied references and evidence links also work independently. Re-enable the link after refreshing the page, opening another project, or rescanning.
+
+Relationship results reflect the current scope. To investigate callers from a particular entry point, ask the agent to analyze the entry file before querying the target function. A `candidate` is an inferred relationship. The MCP process must be able to reach the workbench on the same machine. [Code Graph Skill](skills/code-graph/SKILL.md) · [Analysis API](skills/code-graph/references/api.md)
 
 ## What's new
 
-- Switch between retro pixel dark mode and industrial-gray light mode, with matching edge styles in the canvas and legend.
-- Toggle relationships by clicking their labels. The wordmark has a signal-jitter effect that intensifies while hovered.
-- Details show the file or folder name directly in the open action and display the source's last modified time.
+- Run the standalone workbench or connect through local MCP to query the graph, read source, and open evidence views.
+- The top-bar Agent link shares the current selection and highlights results in the same canvas. A brief pixel sweep marks activation.
+- Focus lays out the one-hop neighborhood on the current canvas. Rearrange visible items in one click and spot explicitly hidden items by their badges.
+- Evidence views include relationship filters, distinct external-file styling, and arrowheads aligned to their targets.
 
-Next up is a clearer path from entry points to source and closer integration with agent harnesses through graph queries, node references, and links back to the workbench.
+Next up is a clearer path from entry points to source, followed by tracing issues from test failures and stack traces.
 
 [Apache-2.0 license](LICENSE)

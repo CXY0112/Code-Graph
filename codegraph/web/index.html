@@ -21,13 +21,17 @@
     <span class="project-name" id="project-name">正在读取项目</span>
     <button type="button" class="utility tree-toggle" id="tree-toggle" aria-controls="project-sidebar" aria-expanded="true"
             aria-label="收起项目结构" title="收起项目结构"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#sidebar-simple"/><use class="icon-pixel" href="/icons.svg#px-sidebar-simple"/></svg></button>
+    <button type="button" class="utility agent-link" id="agent-link" aria-pressed="false"
+            title="共享当前选中项，并接收 Agent 的证据高亮">
+      <span class="agent-pixels" aria-hidden="true"><i></i><i></i><i></i></span><span>Agent 联动</span>
+    </button>
     <div class="top-actions">
       <div class="theme-switch" role="group" aria-label="界面主题">
         <button type="button" data-set-theme="light" aria-label="浅色主题" title="浅色主题" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#sun"/><use class="icon-pixel" href="/icons.svg#px-sun"/></svg></button>
         <button type="button" data-set-theme="dark" aria-label="深色主题" title="深色主题" aria-pressed="false"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#moon"/><use class="icon-pixel" href="/icons.svg#px-moon"/></svg></button>
         <span class="theme-pulse" aria-hidden="true"></span>
       </div>
-      <button type="button" class="utility" id="refresh" aria-label="刷新蓝图" title="刷新蓝图"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#arrow-clockwise"/><use class="icon-pixel" href="/icons.svg#px-arrow-clockwise"/></svg><span class="action-label">刷新蓝图</span></button>
+      <button type="button" class="utility" id="tidy" aria-label="整理蓝图" title="重新排版当前显示的节点和块" disabled><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#arrows-out-simple"/><use class="icon-pixel" href="/icons.svg#px-arrows-out-simple"/></svg><span class="action-label">整理蓝图</span></button>
       <button type="button" class="utility analysis-mode" id="analysis-mode" aria-pressed="false"
               title="切换静态分析与动态调用候选"><span id="analysis-label">静态分析</span></button>
       <button type="button" class="button primary" id="open"><svg class="ui-icon" aria-hidden="true"><use href="/icons.svg#folder-open"/><use class="icon-pixel" href="/icons.svg#px-folder-open"/></svg>打开项目</button>
@@ -49,7 +53,7 @@
           <button type="button" id="overview" aria-pressed="true">总览图</button>
           <button type="button" id="trace" aria-pressed="false" disabled>调用路径</button>
         </div>
-        <fieldset class="edge-options" aria-label="显示的边">
+        <fieldset class="edge-options" id="edge-options" aria-label="显示的边">
           <label><input id="show-calls" type="checkbox" checked><span>调用</span></label>
           <label><input id="show-imports" type="checkbox" checked><span>导入</span></label>
           <label><input id="show-data" type="checkbox"><span>数据</span></label>
@@ -183,6 +187,7 @@
         <button type="button" class="button" id="browse-project">浏览…</button>
       </div>
       <p role="alert" class="form-error" id="form-error" hidden></p>
+      <button type="button" class="utility project-rescan" id="rescan" title="重新读取当前项目源码并更新图谱">重新扫描当前项目</button>
       <div class="dialog-actions">
         <button type="button" class="button" id="load-demo">打开示例</button>
         <div></div>

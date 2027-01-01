@@ -55,6 +55,42 @@ export function dependencies(graph, filters) {
     .map((kind) => [kind, graph[kind] || []]);
 }
 
+const EVIDENCE_COUNTS = { call: "calls", import: "imports", reference: "references", request: "requests",
+  route: "framework", render: "framework", event: "framework" };
+
+export function evidenceFilter(kind) {
+  if (kind === "read" || kind === "write") return "data";
+  if (kind === "column-read" || kind === "column-write" || kind === "lineage") return "columns";
+  return EVIDENCE_COUNTS[kind];
+}
+
+export function evidenceView(index, anchor, evidence, filters) {
+  const visible = new Set([anchor]);
+  const edges = new Map();
+  const blocks = new Map();
+  const origin = index.nodes.get(anchor)?.file;
+  for (const { source, target, kind, status } of evidence) {
+    if (filters && !filters[evidenceFilter(kind)]) continue;
+    if (!index.nodes.has(source) || !index.nodes.has(target)) continue;
+    const key = JSON.stringify([source, target, kind, status]);
+    const count = EVIDENCE_COUNTS[kind] || kind;
+    // API edges are in display direction. The canvas reverses its internal edges.
+    const edge = edges.get(key) || { source: target, target: source, dynamic: status === "candidate", [count]: 0 };
+    edge[count] += 1;
+    edges.set(key, edge);
+    visible.add(source);
+    visible.add(target);
+  }
+  for (const id of [...visible]) {
+    const node = index.nodes.get(id);
+    if (!fileMember(node) || node.file === origin || !index.nodes.has(node.file)) continue;
+    const block = blocks.get(node.file) || addBlock(blocks, node.file, [], true);
+    block.members.add(id);
+    visible.add(node.file);
+  }
+  return chart(index, visible, edges, blocks);
+}
+
 export function overview(index, graph, filters) {
   const classify = sameLevel(index, ROOT);
   const edges = new Map();
@@ -226,45 +262,32 @@ export function omitHidden(chart, hidden) {
   };
 }
 
-export function connectedChart(chart, anchor, index) {
-  if (!anchor) return null;
+export function focusedChart(chart, anchor, index) {
   const groups = new Map((chart.blocks || []).map(({ id, members }) => [id, members]));
-  const members = new Set(groups.get(anchor));
-  const shown = new Set(chart.nodes.map(({ id }) => id));
-  const visible = new Set([anchor]);
-  const queue = [anchor];
-  // A selected file or class can be represented by its visible definitions.
-  for (const id of shown) {
-    let owner = index.nodes.get(id)?.parent;
-    while (owner && owner !== anchor) owner = index.nodes.get(owner)?.parent;
-    if (owner === anchor && (!groups.has(anchor) || members.has(id))) {
-      visible.add(id);
-      queue.push(id);
+  const anchors = new Set([anchor, ...(groups.get(anchor) || [])]);
+  // For objects without a drawn block, use the definitions in the current chart.
+  if (!groups.has(anchor)) {
+    for (const { id } of chart.nodes) {
+      let owner = index.nodes.get(id)?.parent;
+      while (owner && owner !== anchor) owner = index.nodes.get(owner)?.parent;
+      if (owner === anchor) anchors.add(id);
     }
   }
-  for (const id of members) {
-    if (!visible.has(id)) queue.push(id);
-    visible.add(id);
+  const visible = new Set(anchors);
+  const edges = chart.edges.filter(({ source, target }) => anchors.has(source) || anchors.has(target));
+  for (const { source, target } of edges) {
+    visible.add(source);
+    visible.add(target);
   }
-  const adjacent = new Map();
-  for (const { source, target } of chart.edges) {
-    if (!adjacent.has(source)) adjacent.set(source, []);
-    if (!adjacent.has(target)) adjacent.set(target, []);
-    adjacent.get(source).push(target);
-    adjacent.get(target).push(source);
-  }
-  for (let i = 0; i < queue.length; i += 1) {
-    for (const next of adjacent.get(queue[i]) || []) {
-      if (visible.has(next)) continue;
-      visible.add(next);
-      queue.push(next);
-    }
-  }
-  const connected = new Set(visible);
   for (const [id, members] of groups) {
     if (members.some((member) => visible.has(member))) visible.add(id);
   }
-  return { visible, connected };
+  return {
+    nodes: chart.nodes.filter(({ id }) => visible.has(id)),
+    edges,
+    blocks: (chart.blocks || []).filter(({ id }) => visible.has(id))
+      .map((block) => ({ ...block, members: block.members.filter((id) => visible.has(id)) })),
+  };
 }
 
 export function relatedDependencies(index, graph, node) {

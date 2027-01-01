@@ -39,8 +39,8 @@ class AgentQuery:
             raise QueryError(404, "找不到指定节点")
         return node
 
-    def reference(self, node, line=None):
-        params = {"project": self.index.identity["id"], "revision": self.index.identity["revision"],
+    def reference(self, node, line=None, *, revision=None):
+        params = {"project": self.index.identity["id"], "revision": revision or self.index.identity["revision"],
                   "id": node["id"], "kind": node["kind"], "qualified": node["qualified"]}
         if "path" in node:
             params.update(path=node["path"], line=line or node["line"])
